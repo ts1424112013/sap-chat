@@ -4,7 +4,6 @@
         xmlns:mvc="sap.ui.core.mvc"
         xmlns="sap.m"
         xmlns:f="sap.ui.layout.form"
-        xmlns:u="sap.ui.unified"
         xmlns:lingxi="zai.chat.control"
         xmlns:core="sap.ui.core">
 
@@ -163,31 +162,7 @@
                                                                                 value="{chat>/input}"
                                                                                 liveChange=".onSkillInputChange"
                                                                                 class="chatInput"/>
-                                                                        <!-- V9.3：附件回显行（已选附件名 + 移除），默认隐藏；
-                                                                             V13：Agent 模式附件作为任务上下文，同样支持 -->
-                                                                        <HBox id="attachRowHero" visible="false" alignItems="Center" class="attachRow">
-                                                                                <!-- 20261025：附件显示成文件小卡片（类型图标 · 文件名 · 大小与行数 · 移除） -->
-                                                                                <core:Icon id="attachIcoHero" src="sap-icon://document-text" class="attachIco"/>
-                                                                                <VBox renderType="Bare" class="attachInfo">
-                                                                                        <Text id="attachNameHero" class="attachName" wrapping="false"/>
-                                                                                        <Text id="attachMetaHero" class="attachMeta" wrapping="false"/>
-                                                                                </VBox>
-                                                                                <Button id="attachDelHero" icon="sap-icon://decline" type="Transparent"
-                                                                                        tooltip="{i18n>attachRemove}" press=".onAttachRemove" class="attachDel"/>
-                                                                        </HBox>
                                                                         <HBox alignItems="Center" justifyContent="SpaceBetween" class="inputFoot">
-                                                                                <!-- V5.4：角色选择（仅对话模式；Agent 模式不用角色前缀） -->
-                                                                                <HBox alignItems="Center" class="roleBox"
-                                                                                        visible="{= ${chat>/workspaceMode} === 'CHAT' }">
-                                                                                        <ComboBox id="roleSelectHero"
-                                                                                                width="10rem"
-                                                                                                placeholder="{i18n>roleNone}"
-                                                                                                tooltip="{i18n>roleTip}"
-                                                                                                change=".onRoleChange"
-                                                                                                class="roleCombo"/>
-                                                                                        <Button id="roleMngHero" icon="sap-icon://user-edit" type="Transparent"
-                                                                                                tooltip="{i18n>roleManage}" press=".onOpenRoleManage" class="roleMngBtn"/>
-                                                                                </HBox>
                                                                                 <!-- 20261020：模型选择（会话级，每个对话各自记住；对话 / Agent 两模式都显示） -->
                                                                                 <!-- 20261024：技能胶囊（设计稿 01/03/07）：未选「技能 ▾」；选中后与 × 合成一个蓝色胶囊；
                                                                                      不可用时虚线变灰（仍可点，点了说明原因 / 管理员直达技能管理，10.27 #03）。外观由 SkillPanel._paintSkill 给本 HBox 切 skillOn / skillWarn / skillOff / skillOpen -->
@@ -222,20 +197,8 @@
                                                                                         pressed="{chat>/ba/on}"
                                                                                         tooltip="在浏览器里运行任务（会列计划、能派子任务、能读写你选的文件夹）。关掉就回到原引擎"
                                                                                         enabled="{= !${chat>/busy} }" press=".onToggleBrowserAgent" class="thinkPill baPill"/>
-                                                                                <!-- V9.3：文本附件上传 + 发送；
-                                                                                     V13：Agent 模式下附件按钮保留（作为上下文）
-                                                                                     20261012：inputActions 恒靠右（Agent 模式左侧角色区隐藏时不再被挤到左下角） -->
+                                                                                <!-- 20261012：inputActions 恒靠右 -->
                                                                                 <HBox alignItems="Center" class="inputActions">
-                                                                                        <u:FileUploader id="attachHero"
-                                                                                                visible="{parts: [{path: 'chat>/workspaceMode'}, {path: 'chat>/ba/on'}], formatter: '.fmtAttachVisible'}"
-                                                                                                buttonOnly="true"
-                                                                                                buttonText=""
-                                                                                                icon="sap-icon://attachment"
-                                                                                                style="Transparent"
-                                                                                                tooltip="{i18n>attachTip}"
-                                                                                                change=".onFileChosen"
-                                                                                                uploadOnChange="false"
-                                                                                                class="attachBtn"/>
                                                                                         <Button id="sendBtnHero" icon="sap-icon://paper-plane" press=".onSend" type="Emphasized" tooltip="{i18n>send}" class="sendBtn"/>
                                                                                 </HBox>
                                                                         </HBox>
@@ -297,30 +260,7 @@
                                                                                 value="{chat>/input}"
                                                                                 liveChange=".onSkillInputChange"
                                                                                 class="chatInput"/>
-                                                                        <!-- V9.3：附件回显行（V12：仅对话模式显示，控制器统一同步） -->
-                                                                        <HBox id="attachRowDock" visible="false" alignItems="Center" class="attachRow">
-                                                                                <!-- 20261025：附件显示成文件小卡片（类型图标 · 文件名 · 大小与行数 · 移除） -->
-                                                                                <core:Icon id="attachIcoDock" src="sap-icon://document-text" class="attachIco"/>
-                                                                                <VBox renderType="Bare" class="attachInfo">
-                                                                                        <Text id="attachNameDock" class="attachName" wrapping="false"/>
-                                                                                        <Text id="attachMetaDock" class="attachMeta" wrapping="false"/>
-                                                                                </VBox>
-                                                                                <Button id="attachDelDock" icon="sap-icon://decline" type="Transparent"
-                                                                                        tooltip="{i18n>attachRemove}" press=".onAttachRemove" class="attachDel"/>
-                                                                        </HBox>
                                                                         <HBox alignItems="Center" justifyContent="SpaceBetween" class="inputFoot">
-                                                                                <!-- V5.4：左侧角色选择（V12：Agent 模式隐藏 —— 角色前缀不进入任务提问） -->
-                                                                                <HBox alignItems="Center" class="roleBox"
-                                                                                        visible="{= ${chat>/workspaceMode} === 'CHAT' }">
-                                                                                        <ComboBox id="roleSelectDock"
-                                                                                                width="10rem"
-                                                                                                placeholder="{i18n>roleNone}"
-                                                                                                tooltip="{i18n>roleTip}"
-                                                                                                change=".onRoleChange"
-                                                                                                class="roleCombo"/>
-                                                                                        <Button id="roleMngDock" icon="sap-icon://user-edit" type="Transparent"
-                                                                                                tooltip="{i18n>roleManage}" press=".onOpenRoleManage" class="roleMngBtn"/>
-                                                                                </HBox>
                                                                                 <!-- 20261020：模型选择（会话级） -->
                                                                                 <!-- 20261024：技能胶囊（同首页；对话中不放提示行，占位文字写明“仍按某技能的做法”，设计稿 05） -->
                                                                                 <HBox id="skillSlotDock" alignItems="Center" class="skillSlot" visible="{skill>/visible}">
@@ -356,19 +296,8 @@
                                                                                         pressed="{chat>/ba/on}"
                                                                                         tooltip="在浏览器里运行任务（会列计划、能派子任务、能读写你选的文件夹）。关掉就回到原引擎"
                                                                                         enabled="{= !${chat>/busy} }" press=".onToggleBrowserAgent" class="thinkPill baPill"/>
-                                                                                <!-- V9.3：文本附件上传（V13：Agent 模式保留 —— 附件作为任务上下文拼入提问）
-                                                                                     20261012：inputActions 恒靠右 -->
+                                                                                <!-- 20261012：inputActions 恒靠右 -->
                                                                                 <HBox alignItems="Center" class="inputActions">
-                                                                                        <u:FileUploader id="attachDock"
-                                                                                                visible="{parts: [{path: 'chat>/workspaceMode'}, {path: 'chat>/ba/on'}], formatter: '.fmtAttachVisible'}"
-                                                                                                buttonOnly="true"
-                                                                                                buttonText=""
-                                                                                                icon="sap-icon://attachment"
-                                                                                                style="Transparent"
-                                                                                                tooltip="{i18n>attachTip}"
-                                                                                                change=".onFileChosen"
-                                                                                                uploadOnChange="false"
-                                                                                                class="attachBtn"/>
                                                                                         <Button id="sendBtn" icon="sap-icon://paper-plane" press=".onSend" type="Emphasized" tooltip="{i18n>send}" class="sendBtn"/>
                                                                                 </HBox>
                                                                         </HBox>

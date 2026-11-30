@@ -95,9 +95,6 @@ sap.ui.define([
 			if (this._rtInfo) {
 				this._rtInfo(null);
 			}
-			if (this._syncAttachRowVisibility) {
-				this._syncAttachRowVisibility();
-			}
 		},
 
 		/** 预加载引擎并取回上次的文件夹（选文件夹必须在点击里同步调用，引擎得先就绪） */
@@ -160,9 +157,6 @@ sap.ui.define([
 			if (this._paintSkill) {
 				this._paintSkill();
 			}
-			if (this._syncAttachRowVisibility) {
-				this._syncAttachRowVisibility();
-			}
 			if (bOn) {
 				this._baWarm();
 				MessageToast.show(oChat.getProperty("/ba/mock")
@@ -178,10 +172,6 @@ sap.ui.define([
 			// 20261108：开关默认只在设置里；config.browserAgent.toggleInInput = true 时输入框下也放一个
 			var oCfgBa = (window.ZAI_CONFIG && window.ZAI_CONFIG.browserAgent) || {};
 			return sWorkspace === "AGENT" && !!bAvail && oCfgBa.toggleInInput === true;
-		},
-		/** 附件按钮：新引擎下隐藏（文件交给「选择文件夹」，模型按需读，不整份塞进提问） */
-		fmtAttachVisible: function (sWorkspace, bOn) {
-			return !(sWorkspace === "AGENT" && !!bOn);
 		},
 		fmtBaFolderVisible: function (sWorkspace, bAvail, bOn, bFs) {
 			return sWorkspace === "AGENT" && !!bAvail && !!bOn && !!bFs;

@@ -121,8 +121,6 @@ sap.ui.define([
                                 models: [],
                                 messages: [],
                                 quickPrompts: [],  // V5：快捷指令（localStorage 持久化，可增删）
-                                roles: [],          // V5.4：角色清单（{name}，localStorage 持久化，可增删）
-                                currentRole: "",    // V5.4：当前选中角色（空 = 不使用角色）
                                 heroVisible: true,   // 空状态：居中大输入框（DeepSeek 主页风格）
                                 listVisible: false,  // 对话态：消息列表 + 底部输入
                                 // ---- V12/V13：对话 / Agent 两种工作模式 ----
@@ -250,7 +248,6 @@ sap.ui.define([
                         };
                         this.byId("msgInput").addEventDelegate({ onkeydown: fnEnter });
                         this.byId("heroInput").addEventDelegate({ onkeydown: fnEnter });
-                        this._bindFileDrop();   // 20261025：拖文件进窗口 = 添加附件
                         ChartFx.bind();         // 20261025：图表出场动画（只播一次）+ 悬停聚焦与数值提示卡
 
                         // ---------- V8：网关认证由应用层登录承担 ----------
@@ -281,9 +278,6 @@ sap.ui.define([
                                 } else if (oEv.key === "zaiChat-quickPrompts") {
                                         // 其他窗口增删了快捷指令 → 本窗口同步显示（含泡泡重渲染）
                                         that._loadQuickPrompts();
-                                } else if (oEv.key === "zaiChat-roles") {
-                                        // 其他窗口增删了角色 → 本窗口同步（V5.4）
-                                        that._loadRoles();
                                 }
                         });
 
@@ -293,235 +287,6 @@ sap.ui.define([
                         // ---------- V12：初始会话上下文与模式外观（启动恢复在 _refreshSessions 后） ----------
                         this._setSessionContext({ id: sSession, mode: "CHAT", agentType: "", status: "IDLE" });
                         this._applyWorkspaceChrome();
-                },
-
-                /* =========================================================
-                 * V9.3：文本附件上传（第一阶段：前端直读，拼入发送文本）
-                 * 支持：txt/log/abap/csv/json/xml/yaml/md/html/sql 等纯文本
-                 * 限制：单文件 ≤5MB；送入模型内容截断至 30K 字符（meta 注明）
-                 * 编码：UTF-8 优先，失败自动按 GBK 解码（中文 Windows 常见）
-                 * ========================================================= */
-
-                _aAttachExt: ["txt", "log", "text", "abap", "csv", "json", "xml", "yaml", "yml",
-                        "md", "html", "htm", "sql", "py", "java", "js", "css", "ts",
-                        "ini", "cfg", "conf", "properties", "xslt", "wsdl"],
-                _iAttachMaxBytes: 5 * 1024 * 1024,
-                _iAttachMaxChars: 30000,
-
-                onFileChosen: function (oEvent) {
-                        var aFiles = oEvent.getParameter("files");
-                        var oFile = aFiles && aFiles[0];
-                        oEvent.getSource().setValue(""); // 允许重复选择同一文件
-                        if (oFile) {
-                                this._readAttachFile(oFile);
-                        }
-                },
-
-                /** 读入一个附件文件（点回形针选的、拖进来的共用）：校验类型 / 大小 → 解码 → 挂到输入卡 */
-                _readAttachFile: function (oFile) {
-                        var that = this;
-                        var oRB = this.getView().getModel("i18n").getResourceBundle();
-                        var sName = oFile.name || oRB.getText("attachDefaultName");
-                        var iBytes = oFile.size || 0;
-                        var sExt = (sName.split(".").pop() || "").toLowerCase();
-                        var bKnown = sName.indexOf(".") >= 0;
-
-                        if (bKnown && this._aAttachExt.indexOf(sExt) < 0) {
-                                MessageToast.show(oRB.getText("attachBadType") + " " + sName);
-                                return;
-                        }
-                        if (iBytes > this._iAttachMaxBytes) {
-                                MessageToast.show(oRB.getText("attachTooBig") + " " + sName);
-                                return;
-                        }
-
-                        // ArrayBuffer → UTF-8（严格模式）失败转 GBK → 再兜底宽松 UTF-8
-                        oFile.arrayBuffer().then(function (aBuf) {
-                                var sText = "";
-                                try {
-                                        sText = new TextDecoder("utf-8", { fatal: true }).decode(aBuf);
-                                } catch (e1) {
-                                        try {
-                                                sText = new TextDecoder("gbk").decode(aBuf);
-                                        } catch (e2) {
-                                                sText = new TextDecoder("utf-8").decode(aBuf);
-                                        }
-                                }
-                                if (!sText || !sText.replace(/\s/g, "")) {
-                                        MessageToast.show(oRB.getText("attachReadFail") + " " + sName);
-                                        return;
-                                }
-                                that._applyAttachment(sName, iBytes, sText);
-                        }).catch(function () {
-                                MessageToast.show(oRB.getText("attachReadFail") + " " + sName);
-                        });
-                },
-
-                /** 设置附件并刷新两张输入卡的回显行（首页/对话态共用一份状态）
-                 *  V12：Agent 模式下不显示附件行（附件仅对话模式使用） */
-                _applyAttachment: function (sName, iBytes, sText) {
-                        var oRB = this._rb();
-                        var iLines = sText.split("\n").length;
-                        var bTrunc = sText.length > this._iAttachMaxChars;
-                        if (bTrunc) {
-                                sText = sText.slice(0, this._iAttachMaxChars);
-                        }
-                        var sSize = Math.max(1, Math.round(iBytes / 1024)) + "KB";
-                        // 发送文本的附件块：模型可见，界面气泡不显示
-                        var sBlock = "\n\n以下是附件 " + sName + " 的内容（" + sSize +
-                                (bTrunc ? oRB.getText("attachTruncated", [this._iAttachMaxChars]) : "") + "）：\n" +
-                                "```text\n" + sText + "\n```";
-                        this._oAttachment = {
-                                name: sName,
-                                sizeText: sSize,
-                                lines: iLines,
-                                block: sBlock
-                        };
-                        // 20261025：文件小卡片 —— 类型图标 + 文件名 + 「大小 · 行数」
-                        var sMeta = oRB.getText(bTrunc ? "attachChipMetaTrunc" : "attachChipMeta", [sSize, iLines]);
-                        var sIcon = this._attachIcon(sName);
-                        ["Hero", "Dock"].forEach(function (sSuf) {
-                                this.byId("attachName" + sSuf).setText(sName);
-                                this.byId("attachMeta" + sSuf).setText(sMeta);
-                                this.byId("attachIco" + sSuf).setSrc(sIcon);
-                                this.byId("attachRow" + sSuf).setTooltip(sName);
-                        }, this);
-                        this._syncAttachRowVisibility();
-                        // 换了附件（卡片本来就在）也弹一下
-                        var that = this;
-                        setTimeout(function () {
-                                ["attachRowHero", "attachRowDock"].forEach(function (sId) {
-                                        var oDom = that.byId(sId) && that.byId(sId).getDomRef();
-                                        if (oDom) {
-                                                oDom.classList.remove("attachPop");
-                                                void oDom.offsetWidth;
-                                                oDom.classList.add("attachPop");
-                                        }
-                                });
-                        }, 0);
-                },
-
-                /** 附件卡片的类型图标：表格 / 代码 / 其他文本 */
-                _attachIcon: function (sName) {
-                        var sExt = (String(sName).split(".").pop() || "").toLowerCase();
-                        if (sExt === "csv") {
-                                return "sap-icon://table-view";
-                        }
-                        if (["abap", "json", "xml", "yaml", "yml", "html", "htm", "sql", "py", "java", "js", "css", "ts", "xslt", "wsdl"].indexOf(sExt) >= 0) {
-                                return "sap-icon://source-code";
-                        }
-                        return "sap-icon://document-text";
-                },
-
-                /**
-                 * 20261025：把文件拖进窗口 → 输入卡变蓝色虚线框、提示「松开即可添加」；松开 = 和点回形针选文件一样。
-                 * 整个窗口都接（不用瞄准输入框）；有弹窗 / 弹出层开着时不接。不管接不接，都不让浏览器把文件直接打开。
-                 */
-                _bindFileDrop: function () {
-                        if (this._bFileDropBound || typeof document === "undefined") {
-                                return;
-                        }
-                        this._bFileDropBound = true;
-                        var that = this;
-                        var iDepth = 0;
-                        var fnHasFiles = function (e) {
-                                var t = e.dataTransfer && e.dataTransfer.types;
-                                return !!t && Array.prototype.indexOf.call(t, "Files") >= 0;
-                        };
-                        var fnCanDrop = function () {
-                                // MessageToast 也登记在弹出层里（类型是 sap.ui.core.Popup），提示还在时不能因此拒收
-                                var aPop = (InstanceManager.getOpenPopovers() || []).filter(function (p) {
-                                        return !(p && p.getMetadata && p.getMetadata().getName() === "sap.ui.core.Popup");
-                                });
-                                return !!ChatService.getAppUser() && !InstanceManager.hasOpenDialog() && !aPop.length;
-                        };
-                        var fnSet = function (bOn) {
-                                Array.prototype.forEach.call(document.querySelectorAll(".inputCard"), function (oCard) {
-                                        oCard.classList.toggle("fileDragOver", bOn);
-                                        if (bOn && !oCard.querySelector(":scope > .dropHint")) {
-                                                var oHint = document.createElement("div");
-                                                oHint.className = "dropHint";
-                                                oHint.setAttribute("aria-hidden", "true");
-                                                oHint.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" ' +
-                                                        'stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg>' +
-                                                        "<span></span>";
-                                                oHint.querySelector("span").textContent = that._rb().getText("dropHint");
-                                                oCard.appendChild(oHint);
-                                        }
-                                });
-                        };
-                        document.addEventListener("dragenter", function (e) {
-                                if (!fnHasFiles(e)) {
-                                        return;
-                                }
-                                e.preventDefault();
-                                iDepth++;
-                                if (fnCanDrop()) {
-                                        fnSet(true);
-                                }
-                        });
-                        document.addEventListener("dragover", function (e) {
-                                if (!fnHasFiles(e)) {
-                                        return;
-                                }
-                                e.preventDefault();
-                                e.dataTransfer.dropEffect = fnCanDrop() ? "copy" : "none";
-                        });
-                        document.addEventListener("dragleave", function (e) {
-                                if (!fnHasFiles(e)) {
-                                        return;
-                                }
-                                iDepth = Math.max(0, iDepth - 1);
-                                if (!iDepth || !e.relatedTarget) {   // 拖出窗口时 relatedTarget 为空
-                                        iDepth = 0;
-                                        fnSet(false);
-                                }
-                        });
-                        document.addEventListener("drop", function (e) {
-                                if (!fnHasFiles(e)) {
-                                        return;
-                                }
-                                e.preventDefault();
-                                iDepth = 0;
-                                fnSet(false);
-                                var aFiles = e.dataTransfer.files;
-                                if (!fnCanDrop() || !aFiles || !aFiles.length) {
-                                        return;
-                                }
-                                if (aFiles.length > 1) {
-                                        MessageToast.show(that._rb().getText("dropOneFile"));
-                                }
-                                that._readAttachFile(aFiles[0]);
-                                var oInput = that.byId(that.getView().getModel("chat").getProperty("/heroVisible") ? "heroInput" : "msgInput");
-                                if (oInput) {
-                                        oInput.focus();
-                                }
-                        });
-                },
-
-                onAttachRemove: function () {
-                        this._clearAttachment();
-                },
-
-                _clearAttachment: function () {
-                        this._oAttachment = null;
-                        this._syncAttachRowVisibility();
-                },
-
-                /**
-                  * 20261108：Agent 用新引擎时不用附件（附件按钮已隐藏，文件改走「选择文件夹」）。
-                  * 在对话模式选好的附件切到 Agent 后不显示、不拼进提问、也不清掉，回到对话还在
-                  */
-                _attachIgnored: function () {
-                        var oChat = this.getView().getModel("chat");
-                        return !!(oChat && oChat.getProperty("/workspaceMode") === "AGENT" && this._baActive && this._baActive());
-                },
-
-                /** V13：附件回显行可见性 = 已选附件（对话与 Agent 均支持，Agent 作为任务上下文；新引擎除外） */
-                _syncAttachRowVisibility: function () {
-                        var bShow = !!this._oAttachment && !this._attachIgnored();
-                        this.byId("attachRowHero").setVisible(bShow);
-                        this.byId("attachRowDock").setVisible(bShow);
                 },
 
                 /* 20261025：降级演示模式提示（utils/OfflineNotice.js）——「重新连接」再探测一次，通了就刷新页面 */
@@ -593,8 +358,6 @@ sap.ui.define([
                         var oRB = this.getView().getModel("i18n").getResourceBundle();
                         // V5：快捷指令（V8 起经服务层：后端模式存后端，多会话/多端共享）
                         this._loadQuickPrompts();
-                        // V5.4/V8：角色清单（同上）
-                        this._loadRoles();
                         // 模型列表 + 历史 + 会话列表
                         this._loadModels();
                         this._loadHistory();
@@ -633,9 +396,6 @@ sap.ui.define([
                         var bAdmin = ChatService.isAdmin();
                         var oSettings = this.getView().getModel("settings");
                         oSettings.setProperty("/isAdmin", bAdmin);
-                        // 角色管理入口仅管理员可见；泡泡的「＋新增」仅管理员可加
-                        this.byId("roleMngHero").setVisible(bAdmin);
-                        this.byId("roleMngDock").setVisible(bAdmin);
                         // 20261101：换了登录用户 → 报表目录按新用户的授权重读（目录在 _renderHeroBubbles 末尾画）
                         if (this._mCat) {
                                 Object.keys(this._mCat).forEach(function (k) {
@@ -1063,52 +823,32 @@ sap.ui.define([
                 },
 
                 /**
-                  * V12：对话模式发送 —— 角色前缀与附件块拼入提问（原有行为），
-                  * 后端走 AnalyzeCode
+                  * V12：对话模式发送 —— 后端走 AnalyzeCode
                   */
                 _sendChatMessage: function (sText) {
-                        var oChatModel = this.getView().getModel("chat");
-                        var oRB = this._rb();
-                        var sRole = oChatModel.getProperty("/currentRole") || "";
-                        var sMeta = sRole ? oRB.getText("rolePrefix") + sRole : "";
-                        var oAtt = this._oAttachment;
-                        if (oAtt) {
-                                sMeta = (sMeta ? sMeta + " · " : "") +
-                                        oRB.getText("attachMeta", [oAtt.name, oAtt.sizeText]);
-                        }
                         this._executeSend({
                                 mode: "CHAT",
                                 displayText: sText,
-                                meta: sMeta,
-                                // V5.4：角色前缀；V9.3：附件内容块（模型可见，气泡显示原文）
-                                question: (sRole ? "【角色：" + sRole + "】\n" + sText : sText) +
-                                        (oAtt ? oAtt.block : "")
+                                meta: "",
+                                question: sText
                         });
                 },
 
                 /**
                   * V13：Agent 消息发送 —— 连续对话语义（不再是单次任务）。
-                  * 不携带角色前缀；文本附件作为任务上下文拼入提问（不是工具指令）
                   */
                 _sendAgentMessage: function (sText) {
                         var oChatModel = this.getView().getModel("chat");
-                        var oRB = this._rb();
                         var oCtx = oChatModel.getProperty("/currentSession") || {};
-                        var bIgnore = this._attachIgnored();
-                        var oAtt = bIgnore ? null : this._oAttachment;
                         var sMeta = "";
-                        if (oAtt) {
-                                sMeta = oRB.getText("attachMeta", [oAtt.name, oAtt.sizeText]);
-                        }
                         var oSkill = this._skillModel().getProperty("/selected");
-                        if (oSkill) { sMeta = (sMeta ? sMeta + " · " : "") + "技能：" + oSkill.name + " v" + oSkill.version; }
+                        if (oSkill) { sMeta = "技能：" + oSkill.name + " v" + oSkill.version; }
                         this._executeSend({
                                 mode: "AGENT",
                                 agentType: oCtx.agentType || "",
                                 displayText: sText,
                                 meta: sMeta,
-                                keepAttachment: bIgnore,
-                                question: sText + (oAtt ? oAtt.block : "")
+                                question: sText
                         });
                 },
 
@@ -1168,9 +908,6 @@ sap.ui.define([
                         // V16：卡片联动的后续消息（选项/自由输入）不清空用户正在写的草稿
                         if (!oCfg.keepInput) {
                                 oChatModel.setProperty("/input", "");
-                                if (!oCfg.keepAttachment) {
-                                        this._clearAttachment();   // 附件已拼入本次提问（两模式均消费；新引擎没用它就留着）
-                                }
                         }
                         this._refreshMessages();
                         this._scrollToBottom();
@@ -2296,8 +2033,6 @@ sap.ui.define([
                                 sMode === "AGENT" ? sAgentPh : oRB.getText("heroPlaceholder"));
                         oChat.setProperty("/inputPh",
                                 sMode === "AGENT" ? sAgentPh : oRB.getText("inputPlaceholder"));
-                        // V12：附件回显行仅对话模式显示
-                        this._syncAttachRowVisibility();
                         // V16：建议标签随模式切换（对话 = 快捷指令，Agent = 示例问题）
                         this._renderHeroBubbles();
                         // 20261011：场景选择条 + 按场景过滤模型下拉
@@ -4066,181 +3801,6 @@ sap.ui.define([
                                 afterClose: function () { oDialog.destroy(); }
                         });
                         oDialog.addStyleClass("qpDialog");
-                        oDialog.open();
-                },
-
-                /* =========================================================
-                 * V5.4：角色选择（可自定义增删，localStorage 持久化）
-                 * 发送时以「【角色：xxx】」前缀拼进 Question 发给大模型；
-                 * 界面气泡由 _buildEntry 统一剥离前缀、还原为用户原文。
-                 * ========================================================= */
-
-                /** 内置默认角色（首次进入或清空后使用；与清单一致的 {name} 结构） */
-                _defaultRoles: function () {
-                        return [
-                                { name: "项目分析师" },
-                                { name: "ABAP开发专家" },
-                                { name: "功能顾问" },
-                                { name: "测试工程师" }
-                        ];
-                },
-
-                /** V8：角色经服务层加载（后端模式存后端 → 多会话/多端可选不同角色） */
-                _loadRoles: function () {
-                        var that = this;
-                        var oChat = this.getView().getModel("chat");
-                        ChatService.getRolesData().then(function (aSaved) {
-                                oChat.setProperty("/roles", (aSaved && aSaved.length) ? aSaved : that._defaultRoles());
-                                // 上次选中的角色可能已被（其他窗口/其他端）删除，失效则回退为不使用
-                                var sRole = that._oStorage.get("role") || "";
-                                var bAlive = (oChat.getProperty("/roles") || []).some(function (r) {
-                                        return r.name === sRole;
-                                });
-                                oChat.setProperty("/currentRole", bAlive ? sRole : "");
-                                that._refreshRoleCombos();
-                        }).catch(function () {
-                                oChat.setProperty("/roles", that._defaultRoles());
-                                that._refreshRoleCombos();
-                        });
-                },
-
-                _saveRoles: function () {
-                        ChatService.saveRolesData(this.getView().getModel("chat").getProperty("/roles")).catch(function (oErr) {
-                                MessageToast.show(Formatter.escapeHtml((oErr && oErr.message) || String(oErr)));
-                        });
-                },
-
-                /** 首页与对话态两个下拉框统一刷新（首位固定「不使用角色」） */
-                _refreshRoleCombos: function () {
-                        var that = this;
-                        var oRB = this.getView().getModel("i18n").getResourceBundle();
-                        var oChat = this.getView().getModel("chat");
-                        ["roleSelectHero", "roleSelectDock"].forEach(function (sId) {
-                                var oCombo = that.byId(sId);
-                                if (!oCombo) {
-                                        return;
-                                }
-                                oCombo.removeAllItems();
-                                oCombo.addItem(new Item({ key: "", text: oRB.getText("roleNone") }));
-                                (oChat.getProperty("/roles") || []).forEach(function (r) {
-                                        oCombo.addItem(new Item({ key: r.name, text: r.name }));
-                                });
-                                oCombo.setSelectedKey(oChat.getProperty("/currentRole") || "");
-                        });
-                },
-
-                /** 切换角色：持久化并提示 */
-                onRoleChange: function (oEvent) {
-                        var sKey = oEvent.getSource().getSelectedKey() || "";
-                        this.getView().getModel("chat").setProperty("/currentRole", sKey);
-                        this._oStorage.put("role", sKey);
-                        var oRB = this.getView().getModel("i18n").getResourceBundle();
-                        MessageToast.show(sKey ? oRB.getText("roleChanged") + sKey : oRB.getText("roleCleared"));
-                },
-
-                /** 角色管理对话框：清单增删（程序化构建，保存即生效） */
-                onOpenRoleManage: function () {
-                        var that = this;
-                        var oRB = this.getView().getModel("i18n").getResourceBundle();
-                        // V8：管理员可增删；普通用户只读查看
-                        var bAdmin = ChatService.isAdmin();
-
-                        var oInput = new sap.m.Input({
-                                placeholder: oRB.getText("roleAddPh"),
-                                maxLength: 20,
-                                width: "100%"
-                        });
-                        var oListBox = new VBox().addStyleClass("roleList");
-
-                        var fnRefreshList = function () {
-                                oListBox.destroyItems();
-                                (that.getView().getModel("chat").getProperty("/roles") || []).forEach(function (r, i) {
-                                        var oRow = new HBox({ alignItems: "Center" }).addStyleClass("roleRow")
-                                                .addItem(new Text({ text: r.name }).addStyleClass("roleName"));
-                                        if (bAdmin) {
-                                                oRow.addItem(new Button({
-                                                        icon: "sap-icon://decline",
-                                                        type: "Transparent",
-                                                        tooltip: oRB.getText("delQuick"),
-                                                        press: function () {
-                                                                var oChat = that.getView().getModel("chat");
-                                                                var aList = oChat.getProperty("/roles") || [];
-                                                                aList.splice(i, 1);
-                                                                oChat.setProperty("/roles", aList);
-                                                                // 删掉的正是当前选中角色 → 回退为不使用
-                                                                if (oChat.getProperty("/currentRole") === r.name) {
-                                                                        oChat.setProperty("/currentRole", "");
-                                                                }
-                                                                that._saveRoles();
-                                                                that._refreshRoleCombos();
-                                                                fnRefreshList();
-                                                                MessageToast.show(oRB.getText("roleDeleted"));
-                                                        }
-                                                }).addStyleClass("chipDel"));
-                                        }
-                                        oListBox.addItem(oRow);
-                                });
-                        };
-                        fnRefreshList();
-
-                        var fnAddRole = function () {
-                                var sName = (oInput.getValue() || "").trim();
-                                if (!sName) {
-                                        MessageToast.show(oRB.getText("roleRequired"));
-                                        return;
-                                }
-                                var oChat = that.getView().getModel("chat");
-                                var aList = oChat.getProperty("/roles") || [];
-                                if (aList.some(function (r) { return r.name === sName; })) {
-                                        MessageToast.show(oRB.getText("roleExists"));
-                                        return;
-                                }
-                                aList.push({ name: sName });
-                                oChat.setProperty("/roles", aList);
-                                that._saveRoles();
-                                that._refreshRoleCombos();
-                                fnRefreshList();
-                                oInput.setValue("");
-                                MessageToast.show(oRB.getText("roleAdded"));
-                        };
-
-                        var oDialogContent = new sap.m.VBox({ class: "sapUiSmallMargin" })
-                                .addItem(new sap.m.Text({
-                                        text: bAdmin ? oRB.getText("roleManageHintAdmin") : oRB.getText("roleManageHintUser"),
-                                        wrapping: true
-                                }).addStyleClass("hintText"))
-                                .addItem(oListBox);
-                        if (bAdmin) {
-                                oDialogContent.addItem(new HBox({ alignItems: "Center" }).addStyleClass("sapUiSmallMarginTop")
-                                        .addItem(oInput)
-                                        .addItem(new sap.m.Button({
-                                                text: oRB.getText("roleAdd"),
-                                                type: "Emphasized",
-                                                press: fnAddRole
-                                        })));
-                        }
-
-                        var oDialog = new sap.m.Dialog({
-                                title: oRB.getText("roleManageTitle"),
-                                contentWidth: "24rem",
-                                customHeader: new sap.m.Toolbar({ design: "Transparent" })
-                                        .addStyleClass("dlgHeadToolbar")
-                                        .addContent(new sap.m.Title({ level: "H3", text: oRB.getText("roleManageTitle") }).addStyleClass("dlgHeadTitle"))
-                                        .addContent(new sap.m.ToolbarSpacer())
-                                        .addContent(new sap.m.Button({
-                                                icon: "sap-icon://decline",
-                                                type: "Transparent",
-                                                tooltip: oRB.getText("cancel"),
-                                                press: function () { oDialog.close(); }
-                                        }).addStyleClass("dlgCloseBtn")),
-                                content: oDialogContent,
-                                beginButton: new sap.m.Button({
-                                        text: oRB.getText("close"),
-                                        press: function () { oDialog.close(); }
-                                }),
-                                afterClose: function () { oDialog.destroy(); }
-                        });
-                        oDialog.addStyleClass("roleDialog");
                         oDialog.open();
                 },
 

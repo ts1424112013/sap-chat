@@ -563,6 +563,17 @@ CLASS ZCL_AI_CHAT_SERVICE IMPLEMENTATION.
     ENDIF.
     es_result-model_id = ls_cfg-model_id.
 
+    " ---- V2.8: 问题范围检查(与 Agent 共用 check_question_scope，拦下非 SAP 问题) ----
+    DATA(ls_scope) = zcl_ai_agent_service=>check_question_scope(
+                       is_cfg        = ls_cfg
+                       iv_session_id = iv_session_id
+                       iv_question   = iv_question ).
+    IF ls_scope-answer IS NOT INITIAL.
+      es_result-answer = ls_scope-answer.
+      es_result-status = 'OK'.
+      CLEAR lv_prog.
+    ELSE.
+
     " ---- V2.2: 模型级开关 SKIP_SOURCE: 该模型不做源码提取, 按纯对话处理 ----
     IF ls_cfg-skip_source = 'X'.
       CLEAR: lv_prog, lv_tcode.
@@ -769,6 +780,8 @@ CLASS ZCL_AI_CHAT_SERVICE IMPLEMENTATION.
       es_result-elapsed_ms = lv_elapsed.
     ENDIF.
 
+    ENDIF.
+
     lv_seq = append_msg( iv_session_id = iv_session_id iv_prev_seq = '000000'
                          iv_role = 'user' iv_content = iv_question
                          iv_model_id = CONV string( es_result-model_id ) iv_program = lv_prog
@@ -826,7 +839,9 @@ CLASS ZCL_AI_CHAT_SERVICE IMPLEMENTATION.
 
     rv_prompt =
       |你是一位资深的 SAP ABAP / S/4HANA 开发专家, 擅长代码审查、性能优化、| &&
-      |语法分析与重构建议。请使用简体中文回答(用户使用其他语言时跟随用户语言), | &&
+      |语法分析与重构建议。{ zcl_ai_agent_service=>gc_scope_policy }| &&
+      |遇到范围外请求，简短说明服务范围，不回答无关内容。| &&
+      |请使用简体中文回答(用户使用其他语言时跟随用户语言), | &&
       |使用 Markdown 格式组织回答, 代码示例放在 abap 代码块中。| &&
       |分析源码时请依次给出: 1)程序功能概述 2)主要数据结构与数据库表 3)关键业务逻辑 | &&
       |4)潜在问题与优化建议(性能/健壮性/安全), 并给出修改示例。|.

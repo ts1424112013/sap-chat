@@ -422,9 +422,10 @@ check('parse_usage：PUBLIC；自己的 TRY / CATCH cx_root 清空返回，不�
   /json = 'prompt_cache_hit_tokens'/.test(lcUsage) && /json = 'cached_tokens'/.test(lcUsage) && /json = 'eval_count'/.test(lcUsage) &&
   !/ev_/.test(lcUsage));
 const agAudit = methodOf(ag, 'save_audit');
+const agAnalyze = methodOf(ag, 'analyze_agent');
 check('AGENT_SERVICE V15.8：三处调模型都取 ev_usage，并各记一次 log_llm_call',
-  /^\* V15\.8 20261028/m.test(agRaw) && agCnt(/zcl_ai_llm_client=>chat\(/g) === 3 &&
-  agCnt(/ev_usage\s+= ls_(llm|ana)_use/g) === 3 && agCnt(/log_llm_call\( EXPORTING/g) === 3);
+  /^\* V15\.8 20261028/m.test(agRaw) && (agAnalyze.match(/zcl_ai_llm_client=>chat\(/g) || []).length === 3 &&
+  (agAnalyze.match(/ev_usage\s+= ls_(llm|ana)_use/g) || []).length === 3 && (agAnalyze.match(/log_llm_call\( EXPORTING/g) || []).length === 3);
 check('用量只进审计：LLM_CALL 只出现在 save_audit 里（不进 lt_trace / TraceJson / 进度表）',
   agCnt(/'LLM_CALL'/g) === 1 && /tool_id\s+= 'LLM_CALL'/.test(agAudit) && /row_cnt\s+= ls_c-out_tokens/.test(agAudit) &&
   !/phase\s*=\s*'LLM_CALL'/.test(ag));
@@ -1586,6 +1587,46 @@ console.log('\n[21] 报表接力：REPORT_RELAY V1.0 / ROUTER V1.0.9 / REGISTRY 
     /^\* V15\.33 20261117/m.test(agRaw) && agRaw.split(/\r?\n/).every(l => l.length <= 255) && !/\bFINAL\(/.test(ag) &&
     bsM.indexOf('zcl_ai_report_relay=>gc_tool') > 0 && /"params":\\\{/.test(bsM) && /用 params 一并预填/.test(bsM) &&
     /to_upper\( condense\( ls_p-display_label \) \) = lv_kname/.test(cpM));
+}
+
+// ---------- SAP Agent 问题范围检查 ----------
+{
+  console.log('\n[Agent 问题范围] 两条入口在业务执行前判断范围');
+  const scope = methodOf(ag, 'check_question_scope');
+  const browserStart = methodOf(ag, 'browser_start');
+  const browserFinish = methodOf(ag, 'browser_finish');
+  const legacyGate = agAnalyze.indexOf('check_question_scope(');
+  const browserGate = browserStart.indexOf('check_question_scope(');
+  check('原 Agent 在任务、报表和正式模型调用之前收口',
+    legacyGate > agAnalyze.indexOf('ensure_agent_session(') &&
+    /IF ls_scope-answer IS NOT INITIAL\.[\s\S]*?finish_det\([\s\S]*?iv_answer\s+= ls_scope-answer[\s\S]*?RETURN\.\s*ENDIF\./.test(agAnalyze) &&
+    ['zcl_ai_task_service=>task_enabled(', 'zcl_ai_fiori_report_service=>agent_turn(', 'zcl_ai_llm_client=>chat(']
+      .every(next => agAnalyze.indexOf(next) > legacyGate));
+  check('浏览器 Agent 在报表、工具之前收口，返回空工具清单和已结束的运行号',
+    browserGate > browserStart.indexOf('ensure_agent_session(') &&
+    ['zcl_ai_fiori_report_service=>agent_turn(', 'zcl_ai_tool_registry=>get_tools_for_domain(']
+      .every(next => browserStart.indexOf(next) > browserGate) &&
+    /IF ls_scope-answer IS NOT INITIAL\.[\s\S]*?browser_finish\([\s\S]*?IF ev_error IS NOT INITIAL\.\s*RETURN\.\s*ENDIF\.[\s\S]*?es_start-tools_json = `\[\]`\.[\s\S]*?es_start-answer\s+= ls_scope-answer\.\s*RETURN\./.test(browserStart) &&
+    /UPDATE zai_brun SET status = @lv_status/.test(browserFinish) && /IF es_run-status <> 'RUNNING'/.test(methodOf(ag, 'brun_get')));
+  check('范围判断仅接受完整的 ALLOW，规范化大小写/标点，支持应急开关与目录直通，且 get_recent_ctx 符合 7.50 Open SQL',
+    /brun_cfg\( 'SCOPE_CHECK_OFF' \) = 'X'/.test(scope) &&
+    /选择报表/.test(scope) &&
+    /IF lv_error IS NOT INITIAL OR lv_finish = 'length'\.\s*RETURN\./.test(scope) &&
+    /to_upper\(/.test(scope) &&
+    /WHEN 'ALLOW'\.\s*CLEAR rs_scope-answer\./.test(scope) &&
+    /WHEN 'DECLINE'\./.test(scope) && /WHEN 'CLARIFY'\./.test(scope) &&
+    /iv_include_failed = abap_true/.test(scope) &&
+    !/OR\s+@iv_include_failed\s*=/.test(methodOf(ag, 'get_recent_ctx')) &&
+    /WHERE artifact_id = @iv_focus_artifact_id AND owner = @sy-uname\s+AND session_id = @iv_session_id AND status = 'AVAILABLE'/.test(scope));
+  check('原 Agent 审计范围判断调用，浏览器按实际调用次数计入运行预算',
+    /ev_usage\s+= rs_scope-usage/.test(scope) && /iv_kind\s+= `SCOPE`/.test(scope) &&
+    /DATA\(lt_llm_calls\) = ls_scope-calls\./.test(agAnalyze) &&
+    Array.from(agAnalyze.matchAll(/finish_det\([\s\S]*?IMPORTING es_result/g)).every(([call]) => /it_calls\s+= ls_scope-calls/.test(call)) &&
+    /ls_run-model_calls = lines\( ls_scope-calls \)\./.test(browserStart) && /es_start-max_model\s+= .* - ls_run-model_calls\./.test(browserStart));
+  const chatSrc = read('ZCL_AI_CHAT_SERVICE.abap');
+  check('对话模式 ZCL_AI_CHAT_SERVICE 复用范围检查与系统策略',
+    /zcl_ai_agent_service=>check_question_scope\(/.test(methodOf(chatSrc, 'analyze')) &&
+    /zcl_ai_agent_service=>gc_scope_policy/.test(methodOf(chatSrc, 'build_system_prompt')));
 }
 
 console.log('\n' + (fail === 0 ? '全部通过: ' + pass + ' 项' : '失败: ' + fail + ' 项 / 通过: ' + pass + ' 项'));
