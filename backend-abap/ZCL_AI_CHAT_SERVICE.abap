@@ -754,6 +754,8 @@ CLASS ZCL_AI_CHAT_SERVICE IMPLEMENTATION.
     " ---- V2.2: 故障自动切换: 首选模型失败时尝试其他启用模型 ----
     IF lv_error IS NOT INITIAL OR lv_content IS INITIAL.
       DATA: lv_fb_model TYPE string.
+      DATA(lv_primary_err) = lv_error.
+      DATA(lv_primary_ms) = lv_elapsed.
       CLEAR: lv_content, lv_error, lv_fb_model, lv_reasoning.
       chat_fallback( EXPORTING it_messages = lt_messages
                                " V2.2.2: CONV 强制转 string, 规避类型兼容性报错
@@ -765,6 +767,9 @@ CLASS ZCL_AI_CHAT_SERVICE IMPLEMENTATION.
       IF lv_fb_model IS NOT INITIAL.
         es_result-model_id = lv_fb_model.
         lv_content = |{ lv_content }\n\n> 注: 首选模型 { ls_cfg-model_id } 不可用, 本条由模型 { lv_fb_model } 兜底回答。|.
+      ELSEIF lv_error IS INITIAL.
+        lv_error = lv_primary_err.
+        lv_elapsed = lv_primary_ms.
       ENDIF.
     ENDIF.
 

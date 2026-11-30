@@ -1447,6 +1447,8 @@ body, body.sapUiBody { background: var(--bg) !important; }
 /* 「重新生成」只在最后一条回复上 */
 .replyBar .replyRegen { display: none !important; }
 [id$="msgList"] .sapMLIB:last-child .replyBar .replyRegen { display: inline-block !important; }
+.modelReconnect.sapMLnk { display: none; }
+[id$="msgList"] .sapMLIB:last-child .modelReconnect.sapMLnk { display: inline-block; }
 .replyBtn.sapMBtn { height: 1.9rem !important; min-width: 0 !important; padding: 0 !important; }
 .replyBtn .sapMBtnInner {
         width: 1.9rem !important; min-width: 0 !important; height: 1.9rem !important; min-height: 0 !important; padding: 0 !important;

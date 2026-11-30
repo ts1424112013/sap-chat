@@ -238,11 +238,11 @@ sap.ui.define([
                                 if (!sMsg && oError && oError.message) {
                                         sMsg = oError.message;
                                 }
-                                if (oError && oError.statusCode) {
-                                        sMsg = "HTTP " + oError.statusCode + " - " + sMsg;
-                                }
                         } catch (e) {
                                 sMsg = (oError && oError.message) || String(oError);
+                        }
+                        if (oError && oError.statusCode) {
+                                sMsg = "HTTP " + oError.statusCode + " - " + sMsg;
                         }
                         Log.error("ChatService: " + sMsg);
                         return sMsg;

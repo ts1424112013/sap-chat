@@ -3328,6 +3328,9 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
                   CHANGING  ct_calls    = rs_scope-calls ).
 
     rs_scope-answer = '暂时无法判断问题是否属于 SAP 范围，请稍后再试。'.
+    IF lv_error CP 'HTTP 504 *'.
+      rs_scope-answer = 'HTTP 504 模型网关响应超时，请重新连接。'.
+    ENDIF.
     IF lv_error IS NOT INITIAL OR lv_finish = 'length'.
       RETURN.
     ENDIF.
@@ -4573,8 +4576,13 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
       lv_sys = |{ lv_sys }\n\n{ zcl_ai_skill_service=>card( ls_skill ) }|.
     ENDIF.
     IF lv_tools_csv CS 'run_sql'.
+      DATA(lv_sql_max_rows) = zcl_ai_sql_guard=>read_max_rows( ).
+      DATA(lv_sql_max_exec) = zcl_ai_sql_guard=>read_max_exec( ).
       lv_sys = |{ lv_sys }\n\n【SQL 约定】调用 run_sql 前, SQL 里的每张表都要先用 describe_table 确认字段; | &&
-               |只读查询, 结果只回填前 { zcl_ai_sql_executor=>gc_llm_rows } 行, 回答里要说明总行数。|.
+               |只读查询, 单次结果表最多取回 { lv_sql_max_rows } 行(完整明细可由 create_excel_file 的 dataset_ids 直接导出), | &&
+               |仅回填前 { zcl_ai_sql_executor=>gc_llm_rows } 行给模型预览; 本次运行最多执行 { lv_sql_max_exec } 次 run_sql(子代理共用同一配额)。| &&
+               |回答里要说明总行数。Open SQL 不支持 FULL OUTER JOIN 和 FROM 子查询, 跨版本对比先用聚合核对两版键集合是否一致| &&
+               |(一致用 LEFT OUTER JOIN, 不一致用 UNION 补差集或分表核对)。|.
     ENDIF.
     IF lv_tools_csv CS zcl_ai_tool_registry=>gc_tool_data_analysis.
       DATA(lt_da_caps) = zcl_ai_data_analysis_service=>get_capabilities( ).
@@ -4705,10 +4713,10 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
     IF lv_adt_sql = abap_true AND strlen( lv_tools_csv ) + strlen( gc_adt_sql_tool ) + 1 <= 1000.
       brun_add_tool( EXPORTING iv_name   = gc_adt_sql_tool
                                iv_desc   = `执行一条只读 ABAP SQL(Open SQL)查询, 和 Eclipse 的 SQL 控制台一样由 SAP 直接执行, 用你本人的权限。` &&
-                                           `只能是单条 SELECT; 不要写 INTO / UP TO, 返回行数用 max_rows 控制(默认 100, 最多 1000)。` &&
+                                           `只能是单条 SELECT; 不要写 INTO / UP TO, 返回行数用 max_rows 控制(默认 100, 最多 5000)。` &&
                                            `字段用 别名~字段, 常量用单引号, 日期写 YYYYMMDD; 报错时按报错改了再试。`
                                iv_params = `{"type":"object","properties":{"sql":{"type":"string","description":"单条 SELECT 语句"},` &&
-                                           `"max_rows":{"type":"integer","description":"最多返回几行, 默认 100, 最多 1000"},` &&
+                                           `"max_rows":{"type":"integer","description":"最多返回几行, 默认 100, 最多 5000"},` &&
                                            `"purpose":{"type":"string","description":"这条查询查什么(简短中文, 作为结果名称)"}},"required":["sql"]}`
                      CHANGING  cv_json   = lv_tools_json
                                cv_csv    = lv_tools_csv ).
@@ -5498,12 +5506,10 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
 
       WHEN zcl_ai_tool_registry=>gc_tool_run_sql.
         DATA(lv_max_sql) = zcl_ai_sql_guard=>read_max_exec( ).
-        UPDATE zai_brun SET sql_execs = sql_execs + 1
-          WHERE run_id = @ls_run-run_id AND sql_execs < @lv_max_sql.
-        IF sy-dbcnt = 0.
+        IF ls_run-sql_execs >= lv_max_sql.
           lv_json = '{"ok":false,"error":"已达本次运行的 SQL 执行次数上限, 请基于已有结果回答"}'.
         ELSE.
-          " 规范校验: SQL 里每张表都要在本次运行里 describe 过(同原 Agent); EXECUTOR 内仍做完整安全校验
+          " 规范校验: SQL 里每张表都要在本次运行里 describe 过(同原 Agent); 预检拒绝不消耗执行次数
           DATA: lv_sql       TYPE string,
                 lv_sql_clean TYPE string,
                 lt_sql_tabs  TYPE zcl_ai_sql_guard=>tt_names,
@@ -5525,21 +5531,27 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
           IF lv_sql_err IS NOT INITIAL.
             lv_json = |\{"ok":false,"error":"{ json_text( lv_sql_err ) }"\}|.
           ELSE.
-            DATA(ls_exec) = zcl_ai_sql_executor=>run_sql(
-                              iv_sql        = lv_sql
-                              iv_purpose    = zcl_ai_agent_guard=>kv_get( it_kv = lt_norm iv_name = 'purpose' )
-                              iv_session_id = CONV string( ls_run-session_id ) ).
-            IF ls_exec-status = 'OK'.
-              ev_datasets = brun_ds_json( VALUE #( ( ls_exec-dataset ) ) ).   " V15.20: 界面表格 / 图表
+            UPDATE zai_brun SET sql_execs = sql_execs + 1
+              WHERE run_id = @ls_run-run_id AND sql_execs < @lv_max_sql.
+            IF sy-dbcnt = 0.
+              lv_json = '{"ok":false,"error":"已达本次运行的 SQL 执行次数上限, 请基于已有结果回答"}'.
+            ELSE.
+              DATA(ls_exec) = zcl_ai_sql_executor=>run_sql(
+                                iv_sql        = lv_sql
+                                iv_purpose    = zcl_ai_agent_guard=>kv_get( it_kv = lt_norm iv_name = 'purpose' )
+                                iv_session_id = CONV string( ls_run-session_id ) ).
+              IF ls_exec-status = 'OK'.
+                ev_datasets = brun_ds_json( VALUE #( ( ls_exec-dataset ) ) ).   " V15.20: 界面表格 / 图表
+              ENDIF.
+              DATA(ls_feed) = ls_exec-dataset.
+              IF lines( ls_feed-rows ) > zcl_ai_sql_executor=>gc_llm_rows.
+                DELETE ls_feed-rows FROM zcl_ai_sql_executor=>gc_llm_rows + 1.
+              ENDIF.
+              lv_json = '{"ok":' && COND #( WHEN ls_exec-status = 'OK' THEN 'true' ELSE 'false' ) &&
+                        ',"dataset":' && zcl_ai_data_analysis_service=>build_datasets_json(
+                                           it_datas     = VALUE #( ( ls_feed ) )
+                                           iv_max_chars = zcl_ai_agent_guard=>gc_max_result_chars - 200 ) && '}'.
             ENDIF.
-            DATA(ls_feed) = ls_exec-dataset.
-            IF lines( ls_feed-rows ) > zcl_ai_sql_executor=>gc_llm_rows.
-              DELETE ls_feed-rows FROM zcl_ai_sql_executor=>gc_llm_rows + 1.
-            ENDIF.
-            lv_json = '{"ok":' && COND #( WHEN ls_exec-status = 'OK' THEN 'true' ELSE 'false' ) &&
-                      ',"dataset":' && zcl_ai_data_analysis_service=>build_datasets_json(
-                                         it_datas     = VALUE #( ( ls_feed ) )
-                                         iv_max_chars = zcl_ai_agent_guard=>gc_max_result_chars - 200 ) && '}'.
           ENDIF.
         ENDIF.
 
@@ -6309,13 +6321,13 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
 
   METHOD brun_ds_json.
 
-    " 界面表格 / 图表 / 组合分析用: 格式同 AnalysisJson 的 datasets; 单次最多约 300K 字符(按整行裁)
+    " 界面表格 / 图表 / 组合分析 / dataset_ids 导出用: 格式同 AnalysisJson 的 datasets; 单次最多约 4M 字符(按整行裁)
     CLEAR rv.
     IF it_datas IS INITIAL.
       RETURN.
     ENDIF.
     rv = zcl_ai_data_analysis_service=>build_datasets_json( it_datas     = it_datas
-                                                            iv_max_chars = 300000 ).
+                                                            iv_max_chars = 4000000 ).
 
   ENDMETHOD.
 

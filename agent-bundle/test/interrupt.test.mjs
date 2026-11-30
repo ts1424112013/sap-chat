@@ -216,6 +216,40 @@ test("摘要请求失败仍可回答，并保留上次已保存的摘要", async
   assert.ok(requests[1].messages.some(m => m.content === messages.at(-1).content));
 });
 
+test("模型 504 保存可续跑进度，点击继续时带上原问题和防重复指令", async () => {
+  const question = "按工厂分析库存";
+  let recovery;
+  const client = {
+    root: "https://sap.invalid",
+    startRun: async () => ({ runId: "R504", model: "mock", tools: [] }),
+    finishRun: async payload => { recovery = payload; },
+    modelFetch: () => async () => new Response(JSON.stringify({ error: { message: "Upstream timeout" } }), {
+      status: 504, headers: { "Content-Type": "application/json" }
+    })
+  };
+  await assert.rejects(run({ question, client }), {
+    status: "ERROR", httpStatus: 504, partial: /^（未完成：HTTP 504\b/
+  });
+  assert.equal(recovery.status, "ERROR");
+  let messages;
+  await run({ question: "继续", client: {
+    ...client,
+    startRun: async () => ({ runId: "R505", model: "mock", tools: [], chatContext: { messages: [
+      { seq: 1, role: "user", content: question },
+      { seq: 2, role: "assistant", content: recovery.answer },
+      { seq: 3, role: "user", content: "继续" },
+      { seq: 4, role: "assistant", content: "HTTP 504 模型网关响应超时，请重新连接。" }
+    ] } }),
+    modelFetch: () => async (_url, init) => {
+      messages = JSON.parse(init.body).messages;
+      return new Response(JSON.stringify({ choices: [{ index: 0, finish_reason: "stop",
+        message: { role: "assistant", content: "已继续" } }] }), { headers: { "Content-Type": "application/json" } });
+    }
+  } });
+  assert.ok(messages.some(m => m.content === question));
+  assert.match(messages.at(-1).content, /已完成的写入、删除和提交不要重复执行/);
+});
+
 test("收尾遇到临时网络错误时重发同一结果，权限错误直接提示", async () => {
   for (const status of [503, 403]) {
     const bodies = [];

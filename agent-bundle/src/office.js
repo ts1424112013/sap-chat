@@ -907,15 +907,19 @@ export function csvValue(v) {
 }
 
 /** 按结果查看器的列与顺序导出，文本列保留编码和前导零。 */
-export function buildResultXlsx({ name, columns, rows }) {
-  return buildXlsx([{
+export function resultSheet({ name, columns, rows }) {
+  return {
     name,
     columns: columns.map(c => c.label || c.name),
     rows: rows.map(row => columns.map((c, i) => {
       const value = row[i];
       return c.numeric && typeof value === "string" ? csvValue(value) : value;
     }))
-  }]);
+  };
+}
+
+export function buildResultXlsx(dataset) {
+  return buildXlsx([resultSheet(dataset)]);
 }
 
 // ======================================================================

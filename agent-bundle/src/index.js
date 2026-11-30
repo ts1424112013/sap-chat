@@ -20,9 +20,9 @@ import {
 import { ReadonlyMemBackend, skillFiles } from "./readonly-backend.js";
 import { summarizeStep, mainArg, toolOk } from "./step-summary.js";
 import { createAdtClient, ADT_TOOL_SPECS, ADT_PROMPT, ADT_SQL_PROMPT, normalizeUri, parseDataPreview } from "./adt-client.js";
-import { buildXlsx, buildDocx, officeToText, parseCsv, csvValue } from "./office.js";
+import { buildXlsx, buildDocx, officeToText, parseCsv, csvValue, resultSheet } from "./office.js";
 import { lintAbap, lintText } from "./abap-lint.js";
-import { withTableRefs, withoutTableRefs, selectResultTables } from "./result-tables.js";
+import { withTableRefs, withoutTableRefs, selectResultTables, mergeDatasetBatches } from "./result-tables.js";
 
 export const VERSION = "0.17.0";
 export const MEMORY_FILE = "/灵犀记忆.md";
@@ -39,6 +39,7 @@ const builtinCache = { version: "", list: [] };
 /** 文件夹自带的技能：.lingxi/技能/<名字>/SKILL.md */
 export const FOLDER_SKILL_DIR = "/.lingxi/技能/";
 const MAX_TOOL_CHARS = 60000;
+const MODEL_GATEWAY_TIMEOUT = "HTTP 504 模型网关响应超时，请重新连接。";
 const CARD_TOOL_TEXT = "参数卡已经显示给用户。本次运行到此结束，不要再调用工具。";
 
 /**
@@ -181,6 +182,7 @@ const FOLDER_PROMPT = `用户已授权一个本地文件夹，文件工具里的
 - read_file 能读 Excel（.xlsx）、Word（.docx）、PowerPoint（.pptx）：引擎先转成文本再给你（Excel 每行开头是行号、各列用 Tab 分隔），大文件用 offset / limit 分页读；grep 不搜这几种文件里的内容。旧格式 .xls / .doc / .ppt 读不了，请用户另存为新格式。
 - write_file / edit_file 只能写文本文件（txt / md / csv / tsv / json / xml / yaml / sql / abap / html 等）；不写 .bat / .ps1 / .vbs / .js / .sh 等脚本，不写 PDF / 图片。
 - 用户要 Excel 文件时用 create_excel_file，要 Word 文件时用 create_word_file：都是整份新建，不能在原文件上局部修改。改用户已有的 Excel / Word 时，先读原文件，再新建一份（如「原名_修改.xlsx」），不要覆盖原文件，除非用户明确要求覆盖（覆盖会丢掉原来的格式、公式、图片）。
+- SQL 明细需要导出 Excel 时，用 create_excel_file 的工作表 dataset_ids 引用本轮结果表，程序会把已取回的完整明细直接写入文件（单次结果表上限远高于回填给模型的 200 行预览，不要误以为单次只能查 200 行）。跨版本对比先按日期和业务维度在 SAP 对齐、算差值；Open SQL 不支持 FULL OUTER JOIN 和 FROM 子查询，先用聚合核对两版键集合是否一致（一致用 LEFT OUTER JOIN，不一致用 UNION 补差集或分表核对）；超限时按互不重叠的日期或维度分批，优先每批覆盖多个维度。所有批次取齐后用同一个工作表的 dataset_ids 按顺序追加。不要让模型重写明细、把预览当成完整数据或把缺值当成 0；汇总另用 SQL 聚合或少量行生成。
 - 只有用户明确说要删某个文件时才用 delete_file，一次删一个，每次都会让用户确认；不要为了「整理」自己删文件，删文件夹做不到。
 - .lingxi/ 目录是灵犀的备份和修改记录，只读。
 - ${MEMORY_FILE} 是这个文件夹的长期记忆（上限 ${MEMORY_MAX_CHARS} 字）：只记以后还用得上的规则（口径、格式、命名习惯、用户纠正过的做法），不记一次性的数字、查询结果、临时安排，不记密码、令牌等凭据。
@@ -316,7 +318,7 @@ async function makeTitle(model, question, answer, signal) {
 export const NO_RETRY_RE = /权限|未授权|没有授权|无权|not authori[sz]ed|no authori[sz]ation|forbidden|\b403\b|不存在|does not exist|not found|未找到|找不到|未登记|不在白名单|不允许/i;
 export const QUOTA_RE = /已达.*(?:上限|次数上限)|次数已达上限|调用已达上限/;
 const NO_RETRY_HINT = "\n（这类错误重试也不会成功：不要用同样的参数再调用；换别的办法，换不了就告诉用户缺什么。）";
-const QUOTA_HINT = "\n（本次运行该工具的调用次数已用完，换条件重试也会被拒绝：不要再调用这个工具，请直接基于已查到的结果回答。）";
+const QUOTA_HINT = "\n（本次运行该工具的调用次数已用完，换条件重试或派子代理也会被拒绝（子代理共用本次运行的配额）：不要再调用这个工具，请直接基于已查到的结果回答。）";
 /** 同一工具 + 同样参数失败到这么多次就停：确定性错误 2 次，其他（超时等）3 次；整轮连续失败到 6 次也停 */
 export const FAIL_LIMIT = { same: 3, sameNoRetry: 2, inARow: 6 };
 
@@ -551,7 +553,7 @@ export function enrichReportCard(card, args, ctx = {}) {
   return card;
 }
 
-function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBackend, cardCtx) {
+function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBackend, cardCtx, resultTables) {
   // 同一轮并行 describe_table 时串行发给 SAP，避免并发更新 ZAI_BRUN-DESC_TABS 互相覆盖
   let descQueue = Promise.resolve();
   const describedTables = new Set();
@@ -642,7 +644,7 @@ function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBack
         if (!ok && t.name === "run_sql" && NEED_DESC_RE.test(out)) {
           extraHint += "\n（提示：系统按本次运行单独校验 describe_table 记录，请先调用 describe_table 确认该表，不要原样重试 run_sql。）";
         }
-        return withTableRefs((lint ? out + "\n\n" + lint : out) + extraHint, ids);
+        return withTableRefs((lint ? out + "\n\n" + lint : out) + extraHint, ids, resultTables);
       },
       {
         name: t.name,
@@ -720,7 +722,7 @@ function buildDeleteTool(folderBackend) {
 }
 
 /** 新建 Excel / Word（0.13.0）：模型给内容，引擎生成文件；写前同样要用户确认、先备份、可撤回 */
-function buildOfficeTools(folderBackend) {
+function buildOfficeTools(folderBackend, resultTables) {
   const checkPath = (p, ext) => {
     const path = String(p || "").trim();
     if (!path.startsWith("/")) return [null, "工具执行失败：file_path 要以 / 开头，是文件夹里的路径"];
@@ -737,6 +739,12 @@ function buildOfficeTools(folderBackend) {
       if (!Array.isArray(list) || !list.length) return "工具执行失败：sheets 至少要有一个工作表";
       let bytes, preview;
       try {
+        list = list.map(sheet => {
+          if (!sheet?.dataset_ids?.length) return sheet;
+          if (sheet.rows?.length || sheet.columns?.length) throw new Error("引用结果表时，由结果表提供行和表头");
+          const dataset = mergeDatasetBatches(resultTables, sheet.dataset_ids);
+          return { ...resultSheet({ ...dataset, name: sheet.name || dataset.name }), styles: sheet.styles };
+        });
         bytes = await buildXlsx(list);
         preview = await officeToText(path, bytes);
       } catch (e) { return `工具执行失败：${(e && e.message) || e}`; }
@@ -749,7 +757,7 @@ function buildOfficeTools(folderBackend) {
       name: "create_excel_file",
       description: "在用户文件夹里新建一个 Excel（.xlsx）文件（写前会让用户确认；同名文件会被整份覆盖，原文件先备份）。" +
         "有表头时第一行加粗并冻结。可以用 styles 给单元格填底色、改字体颜色、加粗。数字用数值类型传（能求和）；料号、工单号等编号用字符串传（保留前导 0）。" +
-        "报表结果要存成 Excel 时不要用这个，用 save_result_to_folder。",
+        "SQL 等本轮结果表可按编号直接写入，无需重写行。登记报表的完整结果用 save_result_to_folder。",
       schema: {
         type: "object",
         properties: {
@@ -763,6 +771,8 @@ function buildOfficeTools(folderBackend) {
                 name: { type: "string", description: "工作表名（≤ 31 字）" },
                 columns: { type: "array", items: { type: "string" }, description: "表头（列名）" },
                 rows: { type: "array", items: { type: "array", items: {} }, description: "数据行，每行是一个数组，顺序和表头一致" },
+                dataset_ids: { type: "array", minItems: 1, items: { type: "string", pattern: "^D[1-9][0-9]*$" },
+                  description: "直接导出本轮结果表编号（如 D1、D2）。同一工作表里的完整批次必须列顺序相同且范围不重叠。填写此字段时省略 rows 和 columns。" },
                 styles: {
                   type: "array",
                   description: "可选：单元格格式（底色、字体颜色、加粗），如状态列标红、预警行填黄、用底色拼图案。行号按 Excel 里的实际位置（有表头时表头是第 1 行、数据从第 2 行开始）；只设格式不填值的单元格也会显示底色",
@@ -777,8 +787,7 @@ function buildOfficeTools(folderBackend) {
                     required: ["range"]
                   }
                 }
-              },
-              required: ["rows"]
+              }
             }
           }
         },
@@ -912,7 +921,7 @@ const ADT_SQL_TOOL = "adt_run_sql";
  * IT 自由 SQL（0.10.0）：SAP 下发了 adt_run_sql 才挂。先报 /tools/audit（target = SQL 全文，SAP 用 SQL 守卫校验，
  * 被拒就不发），再调 ADT datapreview/freestyle；数据集交给界面画表格，调完回填状态和行数（SAP 记进 ZAI_SQL_LOG）。
  */
-function buildAdtSqlTool(adt, client, run, signal, onDatasets) {
+function buildAdtSqlTool(adt, client, run, signal, onDatasets, resultTables) {
   const spec = (run.tools || []).find(t => t && t.name === ADT_SQL_TOOL);
   if (!spec) return null;
   return tool(
@@ -941,7 +950,7 @@ function buildAdtSqlTool(adt, client, run, signal, onDatasets) {
         out = { text: `工具执行失败：${(e && e.message) || e}`, rows: 0 };
       }
       client.auditAdt({ runId: run.runId, seq, status, ms: Date.now() - t0, rows: out.rows || 0 }, {}).catch(() => {});
-      return withTableRefs(clip(out.text), ids);
+      return withTableRefs(clip(out.text), ids, resultTables);
     },
     { name: ADT_SQL_TOOL, description: spec.description || ADT_SQL_TOOL,
       schema: spec.parameters && typeof spec.parameters === "object" ? spec.parameters : { type: "object", properties: { sql: { type: "string" } }, required: ["sql"] } }
@@ -1388,15 +1397,15 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
     texts: [...trace.filter(x => x && x.type === "say").map(x => x.text).reverse(), o.question || ""],
     onReadResult: text => readResultDatasets.push(...parseReadResultDatasets(text))
   });
-  const tools = buildSapTools(client, runInfo, emit, inner.signal, onCard, onDatasets, folderBackend, cardCtx);
-  if (folderBackend && !(folderBackend.opts && folderBackend.opts.readOnly)) tools.push(buildDeleteTool(folderBackend), ...buildOfficeTools(folderBackend));
+  const tools = buildSapTools(client, runInfo, emit, inner.signal, onCard, onDatasets, folderBackend, cardCtx, resultTables);
+  if (folderBackend && !(folderBackend.opts && folderBackend.opts.readOnly)) tools.push(buildDeleteTool(folderBackend), ...buildOfficeTools(folderBackend, resultTables));
   const canExport = !!(folderBackend && runInfo.export);
   if (canExport) tools.push(buildExportTool(client, runInfo, folderBackend, inner.signal, o.question));
   // ADT 代码工具：SAP 说这次可以用（开关 + 代码分析权限 + 开发显示权限）才挂上
   const canAdt = runInfo.adt === true && typeof client.adtFetch === "function" && typeof client.auditAdt === "function";
   const adtClient = canAdt ? createAdtClient({ fetch: client.adtFetch }) : null;
   if (canAdt) tools.push(...buildAdtTools(adtClient, client, runInfo, inner.signal, folderBackend));
-  const sqlTool = canAdt ? buildAdtSqlTool(adtClient, client, runInfo, inner.signal, onDatasets) : null;
+  const sqlTool = canAdt ? buildAdtSqlTool(adtClient, client, runInfo, inner.signal, onDatasets, resultTables) : null;
   if (sqlTool) tools.push(sqlTool);
   // 问用户：选「我直接说」时和参数卡一样立即停，问题就是这次的回答
   let askOther = "";
@@ -1447,7 +1456,11 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
 
   const { messages, checkpoint } = await prepareChatHistory(o, runInfo, model, ctxPlan, inner.signal);
   if (checkpoint) track({ type: "compacted", scope: "chat" });
-  const lastReply = messages[messages.length - 1];
+  let replyIndex = messages.length - 1;
+  while (messages[replyIndex]?.role === "assistant" && messages[replyIndex].content === MODEL_GATEWAY_TIMEOUT) {
+    replyIndex -= 2;
+  }
+  const lastReply = messages[replyIndex];
   const resume = /^(?:请)?继续(?:上次|刚才)?(?:的任务)?[。！!\s]*$/.test(String(o.question || "").trim())
     && lastReply && lastReply.role === "assistant" && /^（(?:浏览器 Agent )?未完成/.test(lastReply.content);
   let question = o.question;
@@ -1489,6 +1502,7 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
   let datasets = [];
   let status = "OK";
   let errorMsg = "";
+  let httpStatus = 0;
   try {
     {
       const stream = await agent.stream({ messages }, { ...config, streamMode: "updates" });
@@ -1551,6 +1565,8 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
     } else {
       status = o.signal && o.signal.aborted ? "CANCELLED" : "ERROR";
       errorMsg = (e && e.message) || String(e);
+      httpStatus = Number(e?.status) || 0;
+      if (httpStatus === 504) errorMsg = MODEL_GATEWAY_TIMEOUT;
       track({ type: "error", message: errorMsg, status: e && e.status });
     }
   }
@@ -1601,7 +1617,7 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
   }
 
   emit({ type: "phase", phase: "done", status });
-  if (status !== "OK") throw Object.assign(new Error(errorMsg || status), { status, trace, runId: runInfo.runId, partial });
+  if (status !== "OK") throw Object.assign(new Error(errorMsg || status), { status, httpStatus, trace, runId: runInfo.runId, partial });
   return {
     answer, runId: runInfo.runId, trace, card, datasets, title,
     skills: [...skillsUsed.values()],

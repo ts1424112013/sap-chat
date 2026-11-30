@@ -151,6 +151,8 @@ CLASS zcl_ai_sql_executor IMPLEMENTATION.
 
     " ---- 2. 行数上限(配置, 硬上限在 GUARD 中收敛) ----
     DATA(lv_max) = zcl_ai_sql_guard=>read_max_rows( ).
+    " 多读一行判断是否真的超限，只有前 lv_max 行会交给调用者。
+    DATA(lv_fetch_max) = lv_max + 1.
 
     " ---- 3. 拼装子程序池源码 ----
     " 模型语句 + 后端拼接的 INTO/UP TO; 表/字段/语法在编译期即校验
@@ -235,7 +237,7 @@ CLASS zcl_ai_sql_executor IMPLEMENTATION.
       APPEND |DELETE lt_result FROM lv_cut.| TO lt_source.
       APPEND |ENDIF.| TO lt_source.
     ELSE.
-      APPEND |INTO TABLE @DATA(lt_result) UP TO { lv_max } ROWS.| TO lt_source.
+      APPEND |INTO TABLE @DATA(lt_result) UP TO { lv_fetch_max } ROWS.| TO lt_source.
     ENDIF.
     " V1.2.5: 栈引用在 FORM 返回后 FREED(调试实锤 FREED STACK) —— 必须堆上创建
     APPEND |FIELD-SYMBOLS <lt_copy> TYPE ANY TABLE.| TO lt_source.
@@ -307,7 +309,7 @@ CLASS zcl_ai_sql_executor IMPLEMENTATION.
           lv_err  TYPE string.
 
     PERFORM run_sql IN PROGRAM (lv_prog)
-      USING lv_max
+      USING lv_fetch_max
       CHANGING lr_data lv_err.
 
     IF lv_err IS NOT INITIAL.
@@ -351,6 +353,10 @@ CLASS zcl_ai_sql_executor IMPLEMENTATION.
 
         " 行数据(单元格统一转字符串, 长文本截断到 200 字符)
         LOOP AT <lt_data> ASSIGNING FIELD-SYMBOL(<ls_row>).
+          IF lines( rs_run-dataset-rows ) = lv_max.
+            rs_run-dataset-truncated = abap_true.
+            EXIT.
+          ENDIF.
           cells_from_row( EXPORTING is_struct = <ls_row>
                                     io_desc   = lo_line
                           IMPORTING et_cells  = DATA(lt_cells) ).

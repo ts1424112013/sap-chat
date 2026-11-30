@@ -9,6 +9,7 @@ sap.ui.define([
         "sap/m/VBox",
         "sap/m/Text",
         "sap/m/Button",
+        "sap/m/Link",
         "sap/m/FlexItemData",
         "sap/m/Dialog",
         "sap/m/Input",
@@ -48,7 +49,7 @@ sap.ui.define([
         "zai/chat/controller/mixin/BrowserAgentPanel",
         "zai/chat/controller/mixin/RunTimeline",
         "zai/chat/controller/mixin/McpPanel"
-], function (Controller, JSONModel, Item, MessageToast, MessageBox, CustomListItem, HBox, VBox, Text, Button, FlexItemData, Dialog, Input, InstanceManager, HTML, Storage, ChatService, BrowserAgentService, TraceService, Formatter, ChartRenderer, ChartBuilder, ChartFx, AskCard, DataGrid, LingXiMark, LingXiState, OfflineNotice, WelcomeToast, HeroGreeting, UndoToast, SessionGroups, SceneModels, SettingsPanel, EvalPanel, RunTracker, AuthPanel, AuthApprove, CatalogPanel, FioriPanel, SessionMessages, SkillPanel, ResultRestore, ComboPanel, UserAccessPanel, SchedulePanel, BrowserAgentPanel, RunTimeline, McpPanel) {
+], function (Controller, JSONModel, Item, MessageToast, MessageBox, CustomListItem, HBox, VBox, Text, Button, Link, FlexItemData, Dialog, Input, InstanceManager, HTML, Storage, ChatService, BrowserAgentService, TraceService, Formatter, ChartRenderer, ChartBuilder, ChartFx, AskCard, DataGrid, LingXiMark, LingXiState, OfflineNotice, WelcomeToast, HeroGreeting, UndoToast, SessionGroups, SceneModels, SettingsPanel, EvalPanel, RunTracker, AuthPanel, AuthApprove, CatalogPanel, FioriPanel, SessionMessages, SkillPanel, ResultRestore, ComboPanel, UserAccessPanel, SchedulePanel, BrowserAgentPanel, RunTimeline, McpPanel) {
         "use strict";
 
         /**
@@ -990,16 +991,18 @@ sap.ui.define([
                         };
 
                         /** 出错：移除占位气泡，替换为错误消息 */
-                        var fnSetError = function (sMsg) {
+                        var fnSetError = function (sMsg, sReconnect) {
                                 var aMsgs = oChatModel.getProperty("/messages");
+                                var oErrorEntry = that._buildEntry(bAgent ? "assistant" : "error", sMsg, "", "");
+                                oErrorEntry.modelReconnect = sReconnect || oErrorEntry.modelReconnect;
                                 if (bAgent && aMsgs[iAssistantIdx]) {
                                         var sPath = "/messages/" + iAssistantIdx;
-                                        var oErrorEntry = that._buildEntry("assistant", sMsg, "", "");
                                         oChatModel.setProperty(sPath + "/raw", oErrorEntry.raw);
                                         oChatModel.setProperty(sPath + "/html", oErrorEntry.html);
                                         oChatModel.setProperty(sPath + "/time", oErrorEntry.time);
                                         oChatModel.setProperty(sPath + "/streaming", false);
                                         oChatModel.setProperty(sPath + "/waiting", false);
+                                        oChatModel.setProperty(sPath + "/modelReconnect", oErrorEntry.modelReconnect);
                                         that._attachAgentProcess(iAssistantIdx, { status: "ERROR", traceValid: false });
                                         // 正文 HTML 与普通流式渲染一样直接同步到已有控件。
                                         var oBody = that._findMsgBodyCtrl(iAssistantIdx);
@@ -1010,9 +1013,8 @@ sap.ui.define([
                                         return;
                                 }
                                 if (aMsgs[iAssistantIdx] && aMsgs[iAssistantIdx].streaming) {
-                                        aMsgs.splice(iAssistantIdx, 1);
-                                        that._pushEntry("error", sMsg, "");
-                                        that._refreshMessages();
+                                        oErrorEntry.uid = oPending.uid;
+                                        oChatModel.setProperty("/messages/" + iAssistantIdx, oErrorEntry);
                                 }
                         };
 
@@ -1099,6 +1101,9 @@ sap.ui.define([
                                                 that._updateTaskState(oRes, sSessionId, iAssistantIdx);
                                         }
                                         var sAnswer = oRes.answer || oRes.message || oRB.getText("emptyAnswer");
+                                        if (sAnswer === "HTTP 504 模型网关响应超时，请重新连接。") {
+                                                oChatModel.setProperty("/messages/" + iAssistantIdx + "/modelReconnect", "retry");
+                                        }
                                         // 20261110（11.10 #08）：回答末尾的「[[选项: A | B]]」→ 正文去掉这一行，打完后出按钮
                                         oChoice = that._splitChoiceLine ? that._splitChoiceLine(sAnswer) : null;
                                         if (oChoice) {
@@ -1135,7 +1140,7 @@ sap.ui.define([
                                 if (bAgent) {
                                         that._endLive(oPending.uid, "error");
                                 }
-                                fnSetError((oErr && oErr.message) || String(oErr));
+                                fnSetError((oErr && oErr.message) || String(oErr), oErr && oErr.modelReconnect);
                                 if (bAgent) {
                                         that._updateAgentSessionStatus(sSessionId, "ERROR");
                                 }
@@ -2864,6 +2869,12 @@ sap.ui.define([
                                 }));
 
                                 oCol.addItem(oBody);
+                                oCol.addItem(new Link({
+                                        text: oRB.getText("replyReconnect"),
+                                        visible: "{= !!${chat>modelReconnect} && !${chat>streaming} && !${chat>waiting} }",
+                                        enabled: "{= !${chat>/busy} }",
+                                        press: this._onReplyRegen.bind(this)
+                                }).addStyleClass("modelReconnect sapUiTinyMarginTop"));
 
                                 // V1.3 → V16：附加区（数据集表格 + 工具条 + 用户生成的图表卡）。
                                 // 不再自动画图；全部条目统一绑定 extraHtml，改动即局部刷新。
@@ -3842,6 +3853,7 @@ sap.ui.define([
                                 waiting: false,
                                 elapsedText: "",
                                 role: sRole,
+                                modelReconnect: this._modelReconnectFor(sRole, sText),
                                 sender: sSender,
                                 time: Formatter.formatTime(sTime),
                                 meta: sMeta || "",
@@ -3855,6 +3867,14 @@ sap.ui.define([
                                 bubbleClass: "chatBubble",
                                 copyable: sRole !== "user"
                         };
+                },
+
+                _modelReconnectFor: function (sRole, sText) {
+                        if (sRole === "user") { return ""; }
+                        var s = String(sText || "");
+                        if (/^（未完成：(?:504\s+)?HTTP 504\b/.test(s)) { return "resume"; }
+                        return s === "HTTP 504 模型网关响应超时，请重新连接。" || /^错误: HTTP 504\b/.test(s) ||
+                                (sRole === "error" && /^HTTP 504\b/.test(s)) ? "retry" : "";
                 },
 
                 /** 追加一条消息 */
@@ -4037,13 +4057,14 @@ sap.ui.define([
                                 alignItems: "Center",
                                 visible: "{= !${chat>streaming} && !${chat>waiting} && !${chat>requestPending} && !!${chat>raw} }"
                         }).addStyleClass("replyBar" + (oEntry.fb ? " replyRated" : ""));
-                        var fnBtn = function (sIcon, sTip, fnPress, sClass) {
-                                return new Button({ icon: sIcon, type: "Transparent", tooltip: sTip, press: fnPress })
+                        var fnBtn = function (sIcon, sTip, fnPress, sClass, vVisible) {
+                                return new Button({ icon: sIcon, type: "Transparent", tooltip: sTip, press: fnPress,
+                                        visible: vVisible === undefined ? true : vVisible })
                                         .addStyleClass("replyBtn" + (sClass ? " " + sClass : ""));
                         };
                         oBar.addItem(fnBtn("sap-icon://copy", oRB.getText("replyCopy"), this._onReplyCopy.bind(this), "replyCopy"));
                         oBar.addItem(fnBtn("sap-icon://refresh", oRB.getText(oEntry.role === "error" ? "replyRetry" : "replyRegen"),
-                                this._onReplyRegen.bind(this), "replyRegen"));
+                                this._onReplyRegen.bind(this), "replyRegen", "{= !${chat>modelReconnect} }"));
                         ["up", "down"].forEach(function (sVal) {
                                 var oBtn = fnBtn("sap-icon://thumb-" + sVal, oRB.getText(sVal === "up" ? "replyGood" : "replyBad"),
                                         this._onReplyRate.bind(this, sVal), "replyRate" + (oEntry.fb === sVal ? " replyOn" : ""));
@@ -4153,13 +4174,15 @@ sap.ui.define([
                                 oDom.classList.add("replySpin");
                         }
                         var oCtx = oChat.getProperty("/currentSession") || {};
+                        var bResume = oEntry.modelReconnect === "resume" && oCtx.mode === "AGENT";
+                        var sResume = bResume ? "继续" : "";
                         this._flySendPlane();
-                        this._executeSend({
+                        return this._executeSend({
                                 mode: oCtx.mode === "AGENT" ? "AGENT" : "CHAT",
                                 agentType: oCtx.agentType || "",
-                                displayText: oUser.raw,
-                                meta: this._rb().getText("regenMeta"),
-                                question: oUser.question || this._questionOf(oUser),
+                                displayText: sResume || oUser.raw,
+                                meta: this._rb().getText(oEntry.modelReconnect ? "replyReconnect" : "regenMeta"),
+                                question: sResume || oUser.question || this._questionOf(oUser),
                                 keepInput: true    // 不动输入框里写了一半的内容和附件
                         });
                 },

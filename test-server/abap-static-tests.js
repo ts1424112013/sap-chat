@@ -1409,8 +1409,16 @@ console.log('\n[21] 报表接力：REPORT_RELAY V1.0 / ROUTER V1.0.9 / REGISTRY 
       /WHEN `\(`\./.test(gn) && /WHEN `\)`\./.test(gn) && /rv_sql = rv_sql && ` && `\./.test(gn) && /lv_open = abap_true/.test(gn));
     check('EXECUTOR V1.4：含 UNION 不拼 UP TO，取回后删掉第 n 行之后；log_run 为 PUBLIC',
       /^\* V1\.4 20261109/m.test(eRaw) && /lv_union/.test(er) && /\[\^A-Z0-9_\]UNION\[\^A-Z0-9_\]/.test(er) &&
-      /DELETE lt_result FROM lv_cut\./.test(er) && /UP TO \{ lv_max \} ROWS/.test(er) &&
+      /DELETE lt_result FROM lv_cut\./.test(er) && /UP TO \{ lv_fetch_max \} ROWS/.test(er) &&
       e.indexOf('CLASS-METHODS log_run') > -1 && e.indexOf('CLASS-METHODS log_run') < e.indexOf('PRIVATE SECTION'));
+    check('SQL 查询多读一行探测截断，返回的数据行数仍受配置限制',
+      /DATA\(lv_fetch_max\) = lv_max \+ 1\./.test(er) && /USING lv_fetch_max/.test(er) &&
+      /IF lines\( rs_run-dataset-rows \) = lv_max\.\s*rs_run-dataset-truncated = abap_true\.\s*EXIT\./.test(er));
+    check('大明细 SQL 导出保障：brun_ds_json 放宽到 4000000；SQL 预检拒绝不扣 sql_execs；GUARD 次数默认 15 / 上限 30；系统说明告知行数与次数上限',
+      /iv_max_chars = 4000000/.test(methodOf(ag2, 'brun_ds_json')) &&
+      bt.indexOf('zcl_ai_sql_guard=>validate_sql(') < bt.indexOf('UPDATE zai_brun SET sql_execs = sql_execs + 1') &&
+      /gc_exec_default\s+TYPE i VALUE 15\./.test(g) && /IF rv_n > 30\./.test(g) &&
+      /read_max_rows\( \)/.test(bs) && /read_max_exec\( \)/.test(bs) && /FULL OUTER JOIN/.test(bs));
     check('域卡 V1.7：不再推荐 UNION ALL 合并；补零长度正好等于字段长度；业务问题先找报表',
       /V1\.7\s+20261109/.test(cRaw) && !/优先用 UNION ALL 合并/.test(cRaw) && /正好等于字段长度/.test(cRaw) && /【业务问题先找报表】/.test(cRaw));
     check('V15.27：报表清单带说明，超过 BROWSER_MAX_RPT 按相关度挑（skill_score + 事务码 +20）；系统说明写「先找报表」的做法',

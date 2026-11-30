@@ -18,7 +18,8 @@ const TIMEOUT_MS = 60000;
 const PAGE_LINES = 400;
 const MAX_HITS = 60;
 const MAX_CHECK_BYTES = 1024 * 1024;
-const SQL_MAX_ROWS = 1000;
+const SQL_MAX_ROWS = 5000;
+const SQL_MAX_BYTES = 12 * 1024 * 1024;
 const SQL_LLM_ROWS = 200;
 
 /** 对象名：字母数字下划线，可带命名空间（/ABC/ 或 %2fabc%2f），$ 开头的本地包 */
@@ -107,7 +108,7 @@ export class AdtError extends Error {
 export function createAdtClient({ fetch: f }) {
   let csrf = "";
 
-  async function call(path, { method = "GET", accept = "application/*", body, contentType, signal, csrfRetry = true } = {}) {
+  async function call(path, { method = "GET", accept = "application/*", body, contentType, signal, csrfRetry = true, maxBytes = MAX_BYTES } = {}) {
     if (!path.startsWith(ADT_ROOT + "/")) throw new AdtError("ADT 地址不合法", 0);
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(new Error("timeout")), TIMEOUT_MS);
@@ -133,7 +134,7 @@ export function createAdtClient({ fetch: f }) {
     // 令牌过期：重取一次再试
     if (res.status === 403 && method !== "GET" && csrfRetry && /required/i.test(res.headers.get("x-csrf-token") || "")) {
       csrf = "";
-      return call(path, { method, accept, body, contentType, signal, csrfRetry: false });
+      return call(path, { method, accept, body, contentType, signal, csrfRetry: false, maxBytes });
     }
     if (!res.ok) {
       const why = excMessage(text);
@@ -141,8 +142,8 @@ export function createAdtClient({ fetch: f }) {
       if (res.status === 404) throw new AdtError("对象不存在，或这类对象不支持这个操作" + (why ? "：" + why : ""), 404);
       throw new AdtError(`ADT 返回 ${res.status}` + (why ? "：" + why : ""), res.status);
     }
-    const truncated = text.length > MAX_BYTES;
-    return { text: truncated ? text.slice(0, MAX_BYTES) : text, truncated };
+    const truncated = text.length > maxBytes;
+    return { text: truncated ? text.slice(0, maxBytes) : text, truncated };
   }
 
   async function fetchToken(signal) {
@@ -395,14 +396,17 @@ export function createAdtClient({ fetch: f }) {
     if (!/^select\s/i.test(q)) throw new AdtError("只能执行单条 SELECT 语句", 0);
     const n = Math.min(Math.max(parseInt(max_rows, 10) || 100, 1), SQL_MAX_ROWS);
     const t0 = Date.now();
-    const r = await call(`${ADT_ROOT}/datapreview/freestyle?rowNumber=${n}`, {
+    // 多请求 1 行探测是否真的超限（SAP datapreview 的 totalRows 往往等于本次取回行数）
+    const r = await call(`${ADT_ROOT}/datapreview/freestyle?rowNumber=${n + 1}`, {
       method: "POST", body: q, contentType: "text/plain; charset=utf-8",
-      accept: "application/xml, application/vnd.sap.adt.datapreview.table.v1+xml", signal
+      accept: "application/xml, application/vnd.sap.adt.datapreview.table.v1+xml", signal, maxBytes: SQL_MAX_BYTES
     });
-    const ds = parseDataPreview(r.text, String(purpose || "").trim().slice(0, 60) || "SQL 查询结果");
+    if (r.truncated) throw new AdtError("SQL 返回结果体积过大，请缩小查询范围或减少列后分批查询", 0);
+    const ds = parseDataPreview(r.text, String(purpose || "").trim().slice(0, 60) || "SQL 查询结果", n);
     ds.elapsed_ms = Date.now() - t0;
     const rows = ds.rows;
     const head = `${ds.name}：共 ${ds.total_rows} 行` + (ds.total_rows > rows.length ? `（只取回前 ${rows.length} 行，要全量请先 GROUP BY 汇总或加条件）` : "") +
+      (ds.truncated && ds.total_rows === rows.length ? "（已超过单次行数上限，请缩小查询范围或调大 max_rows 后分批）" : "") +
       (rows.length > SQL_LLM_ROWS ? `；下面只列前 ${SQL_LLM_ROWS} 行` : "") + `；耗时 ${ds.elapsed_ms} 毫秒。`;
     if (!ds.columns.length) return { text: head + "\n（没有返回列）", rows: 0, dataset: ds };
     const tsv = [ds.columns.map(c => c.label && c.label !== c.name ? `${c.name}(${c.label})` : c.name).join("\t")]
@@ -417,7 +421,7 @@ export function createAdtClient({ fetch: f }) {
 const NUM_TYPE = /^(I|INT[1248]?|B|S|P|F|DEC|CURR|QUAN|FLTP|DECFLOAT(16|34)?|D16[DNR]?|D34[DNR]?)$/i;
 
 /** datapreview 结果 XML → 数据集 { name, status, total_rows, truncated, columns, rows, source } */
-export function parseDataPreview(text, name) {
+export function parseDataPreview(text, name, maxRows = Infinity) {
   const doc = parseXml(text);
   if (!doc) throw new AdtError("SQL 结果解析失败", 0);
   const cols = all(doc, "columns").map(c => {
@@ -435,9 +439,12 @@ export function parseDataPreview(text, name) {
       return String(v).trim() !== "" && Number.isFinite(x) ? x : v;
     }));
   }
+  const overLimit = rows.length > maxRows;
+  if (overLimit) rows.length = maxRows;
   const totEl = all(doc, "totalRows")[0];
-  const total = Math.max(Number(totEl ? totEl.textContent : 0) || 0, rows.length);
-  return { name, status: "OK", total_rows: total, truncated: total > rows.length,
+  const reportedTotal = Number(totEl?.textContent) || 0;
+  const total = Math.max(reportedTotal, rows.length);
+  return { name, status: "OK", total_rows: total, truncated: overLimit || total > rows.length,
     columns: cols.map(c => ({ name: c.name, label: c.label, numeric: c.numeric })), rows, source: "ADT SQL" };
 }
 
@@ -445,7 +452,8 @@ export function parseDataPreview(text, name) {
 export const ADT_SQL_PROMPT = `可以用 adt_run_sql 直接查 SAP 表（只读，由 SAP 执行，权限和你在 Eclipse SQL 控制台里一样）：
 - 业务数据的问题先看有没有合适的已登记报表；没有，或用户就是要查表时，再写 SQL。有 adt_run_sql 时不要用 run_sql。
 - 写之前用 describe_table 确认表和字段，不要猜字段名；字段写 别名~字段，常量用单引号，日期写 YYYYMMDD，编号字段补前导零到字段长度。
-- 大表（MATDOC、MSEG、ACDOCA、BSEG、VBFA、CDPOS、RESB 等）必须带过滤条件（日期范围、工厂、单号或料号）；统计类先 GROUP BY，不要拉大量明细。
+- max_rows 默认 100、最高 5000；回填给模型预览最多 200 行，完整结果表可直接由 create_excel_file 的 dataset_ids 导出（需要明细导出时请显式传较大的 max_rows）。
+- 大表（MATDOC、MSEG、ACDOCA、BSEG、VBFA、CDPOS、RESB 等）必须带过滤条件（日期范围、工厂、单号或料号）；统计类先 GROUP BY，不要拉大量明细。Open SQL 不支持 FULL OUTER JOIN 和 FROM 子查询。
 - 报错时按报错改了再试，同一个错不要试两次以上；被拒绝（受保护表、没有表权限）时如实告诉用户，不要换表绕过。
 - 回答里附上最后执行的 SQL，并说明是直接查表的结果、口径没有和公司报表核对。`;
 

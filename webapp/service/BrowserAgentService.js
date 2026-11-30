@@ -352,6 +352,9 @@ sap.ui.define([
 					// 下一轮「继续」的对话历史就带着它；还没开始就失败（没部署 / 没权限）照旧给报错说明
 					var err = new Error(e && e.partial ? e.partial : that._errText(e));
 					err.result = res;
+					if (e && Number(e.httpStatus || e.status) === 504) {
+						err.modelReconnect = e.partial ? "resume" : "retry";
+					}
 					throw err;
 				});
 			});

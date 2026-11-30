@@ -433,5 +433,29 @@ async function test(name, fn) { await fn(); passed++; console.log('  ✅ ' + nam
     assert.ok(html.includes('<summary>查看详情</summary>') && html.includes('<summary>查看 SQL</summary>'));
   });
 
+  await test('504 重连链接：有进度时继续，范围检查超时重发原问题，旧消息和忙碌中不提交', () => {
+    const c = controller(); activate(c, 'A');
+    c.models.chat.setProperty('/currentSession', { id: 'A', mode: 'AGENT' });
+    const user = c._buildEntry('user', '显示的问题', '', '');
+    user.question = '按原条件查数';
+    const partial = c._buildEntry('assistant', '（未完成：HTTP 504 模型网关响应超时，请重新连接。）', '', '');
+    const timeout = c._buildEntry('assistant', 'HTTP 504 模型网关响应超时，请重新连接。', '', '');
+    const calls = [];
+    c._executeSend = args => calls.push(args);
+    c._flySendPlane = () => {};
+    const click = entry => c._onReplyRegen({ getSource: () => ({
+      getBindingContext: () => ({ getObject: () => entry }), getDomRef: () => null
+    }) });
+    c.models.chat.setProperty('/messages', [user, partial]);
+    click(partial);
+    c.models.chat.setProperty('/messages', [user, partial, user, timeout]);
+    click(partial);
+    click(timeout);
+    c.models.chat.setProperty('/busy', true);
+    click(timeout);
+    assert.deepEqual(calls.map(x => [x.question, x.keepInput]), [['继续', true], ['按原条件查数', true]]);
+    assert.equal(c._modelReconnectFor('assistant', 'SAP 错误说明中举例 HTTP 504'), '');
+  });
+
   console.log(`\n━━ 结果：${passed} 通过，0 失败`);
 })().catch((err) => { console.error(err); process.exitCode = 1; });

@@ -51,6 +51,125 @@ class MemDir {
   }
 }
 
+test("Excel 引用 SQL 批次写入 5520 行，拒绝导出明细截断的批次", async () => {
+  const folder = new MemDir();
+  const outcomes = [];
+  const columns = [{ name: "CODE", label: "编号" }, { name: "DIFF", label: "差值", numeric: true }];
+  const queries = [0, 1, 2, 3].map(i => ({ id: `sql-${i}`, type: "function", function: {
+    name: "run_sql", arguments: JSON.stringify({ batch: i })
+  } }));
+  const exportCall = (id, path, dataset_ids) => ({ id, type: "function", function: {
+    name: "create_excel_file", arguments: JSON.stringify({ file_path: path, sheets: [{ name: "对比", dataset_ids }] })
+  } });
+  const steps = [queries, [exportCall("all", "/对比.xlsx", ["D1", "D2", "D3"])],
+    [exportCall("partial", "/缺行.xlsx", ["D4"])] ];
+  await run({
+    question: "按三批取数，导出完整对比 Excel",
+    folder,
+    confirm: async () => true,
+    client: {
+      root: "https://sap.test",
+      startRun: async () => ({ runId: "bulk", model: "mock", tools: [{ name: "run_sql", parameters: {
+        type: "object", properties: { batch: { type: "integer" } }, required: ["batch"]
+      } }] }),
+      finishRun: async () => {},
+      execTool: async ({ args: { batch } }) => ({
+        ok: true,
+        content: '{"ok":true,"preview":"只给模型看几行示例"}',
+        datasets: [{ name: "版本对比", columns, total_rows: 1840, rows: Array.from(
+          { length: batch === 3 ? 200 : 1840 }, (_, i) => [String(batch * 1840 + i).padStart(6, "0"), "12.5-"]
+        ) }]
+      }),
+      modelFetch: () => async (_url, init) => {
+        const request = JSON.parse(init.body);
+        const last = request.messages.at(-1);
+        if (last.role === "tool") outcomes.push(last.content);
+        assert.ok(!JSON.stringify(request.messages).includes("005519"));
+        const tool_calls = steps.shift();
+        return new Response(JSON.stringify({ choices: [{ index: 0, finish_reason: tool_calls ? "tool_calls" : "stop",
+          message: { role: "assistant", content: tool_calls ? null : "已完成", tool_calls } }] }),
+        { headers: { "Content-Type": "application/json" } });
+      }
+    }
+  });
+  const bytes = folder.files.get("对比.xlsx").bytes;
+  const zip = openZip(bytes);
+  const sheet = new TextDecoder().decode(await zip.read("xl/worksheets/sheet1.xml"));
+  const shared = new TextDecoder().decode(await zip.read("xl/sharedStrings.xml"));
+  assert.match(sheet, /<row r="5521"/);
+  assert.match(sheet, /<v>-12\.5<\/v>/);
+  assert.match(shared, /005519/);
+  assert.ok(outcomes.some(text => text.includes("5520 行")));
+  assert.ok(outcomes.some(text => text.includes("D4（已存 200 / 共 1840 行） 的明细不完整")));
+  assert.ok(outcomes.some(text => text.includes("D4 的明细不完整")));
+  assert.ok(!folder.files.has("缺行.xlsx"));
+});
+
+test("adt_run_sql 用 n+1 探测截断：超过 max_rows 标截断且只保留 n 行，恰好 n 行不误报", async () => {
+  const { createAdtClient } = await import("../src/adt-client.js");
+  const prevDOMParser = globalThis.DOMParser;
+  const makeEl = (localName, attrs = {}, textContent = "", children = []) => ({
+    localName,
+    attributes: Object.entries(attrs).map(([k, v]) => ({ localName: k, value: v })),
+    textContent,
+    getElementsByTagNameNS: (_ns, name) => {
+      const out = [];
+      const walk = nodes => {
+        for (const n of nodes) {
+          if (n.localName === name) out.push(n);
+          walk(n.children || []);
+        }
+      };
+      walk(children);
+      return out;
+    },
+    children
+  });
+  globalThis.DOMParser = class {
+    parseFromString(xml) {
+      const total = /<dataPreview:totalRows>(\d+)<\/dataPreview:totalRows>/.exec(xml)?.[1] || "0";
+      const vals = [...xml.matchAll(/<dataPreview:data>(.*?)<\/dataPreview:data>/g)].map(m => makeEl("data", {}, m[1]));
+      const col = makeEl("columns", {}, "", [
+        makeEl("metadata", { name: "MATNR", description: "物料", type: "C" }),
+        ...vals
+      ]);
+      const root = makeEl("root", {}, "", [col, makeEl("totalRows", {}, total)]);
+      return {
+        getElementsByTagName: () => [],
+        getElementsByTagNameNS: (ns, name) => root.getElementsByTagNameNS(ns, name)
+      };
+    }
+  };
+  try {
+    const requested = [];
+    const buildXml = (rows, totalRows) =>
+      `<tableData>${rows.map(v => `<dataPreview:data>${v}</dataPreview:data>`).join("")}<dataPreview:totalRows>${totalRows}</dataPreview:totalRows></tableData>`;
+    let mode = "over";
+    const adt = createAdtClient({
+      fetch: async (path, init) => {
+        if (path.endsWith("/discovery")) return new Response("", { status: 200, headers: { "x-csrf-token": "tok" } });
+        requested.push(path);
+        const body = mode === "over" ? buildXml(["A1", "A2", "A3"], 3) : buildXml(["A1", "A2"], 2);
+        return new Response(body, { status: 200 });
+      }
+    });
+    const over = await adt.runSql({ sql: "SELECT MATNR FROM MARA", max_rows: 2, purpose: "超限" });
+    assert.equal(requested[0], "/sap/bc/adt/datapreview/freestyle?rowNumber=3");
+    assert.equal(over.rows, 2);
+    assert.equal(over.dataset.truncated, true);
+    assert.deepEqual(over.dataset.rows, [["A1"], ["A2"]]);
+
+    mode = "exact";
+    const exact = await adt.runSql({ sql: "SELECT MATNR FROM MARA", max_rows: 2, purpose: "恰好两行" });
+    assert.equal(requested[1], "/sap/bc/adt/datapreview/freestyle?rowNumber=3");
+    assert.equal(exact.rows, 2);
+    assert.equal(exact.dataset.truncated, false);
+    assert.deepEqual(exact.dataset.rows, [["A1"], ["A2"]]);
+  } finally {
+    globalThis.DOMParser = prevDOMParser;
+  }
+});
+
 test("聊天导出传递筛选条件，只在 SAP 确认已筛选时保存匹配的数据", async () => {
   const filters = [{ column: "工厂", op: "eq", value: "1000" }];
   for (const scenario of ["filtered", "unsupported", "unconfirmed", "full"]) {

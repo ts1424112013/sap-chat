@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { run } from "../src/index.js";
-import { selectResultTables } from "../src/result-tables.js";
+import { selectResultTables, withTableRefs, withoutTableRefs } from "../src/result-tables.js";
 
 test("只有本轮明确选择的表进入回答，过程预览仍按工具归属显示", async () => {
   const names = ["试查物料", "最终排名", "复核数量"];
@@ -203,4 +203,18 @@ test("同一轮并行 describe_table 串行发送给 SAP，避免覆盖 ZAI_BRUN
   assert.equal(maxInFlight, 1);
   assert.equal(descTabs, "RESB,MSEG");
   assert.equal(res.answer, "RESB 与 MSEG 均查询成功。");
+});
+
+test("withTableRefs 对截断或不完整结果表立即提示，withoutTableRefs 仍正常移除尾行编号", () => {
+  const tables = new Map([
+    ["D1", { name: "完整", columns: [{ name: "A" }], total_rows: 100, truncated: false, rows: Array(100).fill(["1"]) }],
+    ["D2", { name: "被截断", columns: [{ name: "A" }], total_rows: 1840, truncated: false, rows: Array(200).fill(["1"]) }],
+    ["D3", { name: "超限", columns: [{ name: "A" }], total_rows: 5000, truncated: true, rows: Array(5000).fill(["1"]) }]
+  ]);
+  const ok = withTableRefs("查询成功", ["D1"], tables);
+  assert.equal(ok, "查询成功\n\n可展示的结果表编号：D1");
+  const warn = withTableRefs("查询成功", ["D1", "D2", "D3"], tables);
+  assert.match(warn, /结果表 D2（已存 200 \/ 共 1840 行）、D3（已存 5000 行，已达上限） 的明细不完整/);
+  assert.match(warn, /\n\n可展示的结果表编号：D1, D2, D3$/);
+  assert.ok(!withoutTableRefs(warn).includes("可展示的结果表编号"));
 });
