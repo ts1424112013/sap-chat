@@ -6,6 +6,7 @@ sap.ui.define([
         // 仅保存本次页面生命周期内的消息数据，不缓存 UI5 控件或写入浏览器存储。
         return {
                 _clearSessionMessages: function () {
+                        this.getView().getModel("chat").setProperty("/input", "");
                         this._skillSelections = {};
                         this._skillActiveKey = "";
                         this._skillLoadToken = (this._skillLoadToken || 0) + 1;
@@ -26,6 +27,7 @@ sap.ui.define([
                         if (oState && this._sMessagesSession === sSid) {
                                 var oChat = this.getView().getModel("chat");
                                 oState.messages = oChat.getProperty("/messages") || [];
+                                oState.draft = oChat.getProperty("/input") || "";
                                 oState.currentTask = oChat.getProperty("/currentTask");
                                 oState.taskBadge = oChat.getProperty("/taskBadge") || "";
                                 oState.taskBadgeState = oChat.getProperty("/taskBadgeState") || "None";
@@ -34,8 +36,16 @@ sap.ui.define([
                         return oState;
                 },
 
-                _activateSessionMessages: function (sSid, sMode) {
-                        if (this._sMessagesSession === sSid) { return; }
+                _activateSessionMessages: function (sSid, sMode, sDraft) {
+                        var oChat = this.getView().getModel("chat");
+                        if (this._sMessagesSession === sSid) {
+                                if (sDraft !== undefined) {
+                                        var oCur = this._sessionMessageState(sSid);
+                                        if (oCur) { oCur.draft = sDraft; }
+                                        oChat.setProperty("/input", sDraft || "");
+                                }
+                                return;
+                        }
                         var oPrev = this._sessionMessageState(this._sMessagesSession);
                         if (oPrev) {
                                 // 被中断的普通回复仍需回读后端，不能永久停留在占位/半截打字状态。
@@ -47,14 +57,15 @@ sap.ui.define([
                         var oState = this._mSessionMessages[sSid];
                         if (!oState) {
                                 oState = this._mSessionMessages[sSid] = {
-                                        messages: [], loaded: false, version: 0, mode: sMode,
+                                        messages: [], draft: "", loaded: false, version: 0, mode: sMode,
                                         currentTask: null, taskBadge: ""
                                 };
                         }
                         this._sMessagesSession = sSid;
                         // 宿主控件随列表销毁重建；缓存只保留消息条目和稳定 uid。
                         this._mAskHosts = {};
-                        var oChat = this.getView().getModel("chat");
+                        if (sDraft !== undefined) { oState.draft = sDraft; }
+                        oChat.setProperty("/input", oState.draft || "");
                         oChat.setProperty("/messages", oState.messages);
                         oChat.setProperty("/currentTask", oState.currentTask);
                         oChat.setProperty("/taskBadge", oState.taskBadge);

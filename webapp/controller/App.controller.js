@@ -909,6 +909,8 @@ sap.ui.define([
                         // V16：卡片联动的后续消息（选项/自由输入）不清空用户正在写的草稿
                         if (!oCfg.keepInput) {
                                 oChatModel.setProperty("/input", "");
+                                var oSentState = this._mSessionMessages && this._mSessionMessages[sSessionId];
+                                if (oSentState) { oSentState.draft = ""; }
                         }
                         this._refreshMessages();
                         this._scrollToBottom();
@@ -1971,7 +1973,7 @@ sap.ui.define([
                         var oChat = this.getView().getModel("chat");
                         var oSettings = this.getView().getModel("settings");
                         var sMode = oCtx.mode === "AGENT" ? "AGENT" : "CHAT";
-                        this._activateSessionMessages(oCtx.id || "", sMode);
+                        this._activateSessionMessages(oCtx.id || "", sMode, oCtx.draft);
                         oChat.setProperty("/currentSession", {
                                 id: oCtx.id || "",
                                 mode: sMode,
@@ -3001,6 +3003,16 @@ sap.ui.define([
                                                 }
                                         });
                                 });
+                                // 组合结果先准备好了，首问发送前会话还未写入 SAP 的会话列表。
+                                (that._aAllSessions || []).forEach(function (oLocal) {
+                                        var oState = that._mSessionMessages && that._mSessionMessages[oLocal.SessionId];
+                                        if (!oState || !oState.pendingCombo) { return; }
+                                        if (oSeen[oLocal.SessionId]) {
+                                                oState.pendingCombo = false;
+                                        } else {
+                                                aAll.unshift(oLocal);
+                                        }
+                                });
                                 that._aAllSessions = aAll;        // V12：跨模式缓存
                                 that._oSessHits = null;           // 列表有变化：搜索结果按最新数据重查
                                 that._applySessionFilter();
@@ -3010,10 +3022,12 @@ sap.ui.define([
                                         that._restoreStartupWorkspace();
                                 }
                         }).catch(function () {
-                                that._aAllSessions = [];
+                                that._aAllSessions = (that._aAllSessions || []).filter(function (oLocal) {
+                                        var oState = that._mSessionMessages && that._mSessionMessages[oLocal.SessionId];
+                                        return oState && oState.pendingCombo;
+                                });
                                 that._mSessMore = {};
-                                that.getView().getModel("session").setProperty("/sessions", []);
-                                that._syncSessionHighlight();
+                                that._applySessionFilter();
                         });
                 },
 
@@ -3089,6 +3103,14 @@ sap.ui.define([
                                 };
                                 ChatService.getSessions({ mode: sMode, top: iN + 1, search: sQ }).then(function (a) {
                                         var aRows = that._normSessRows(a);
+                                        var mSeen = {};
+                                        aRows.forEach(function (r) { mSeen[r.SessionId] = true; });
+                                        that._localSessions(sMode, sQ).forEach(function (oLocal) {
+                                                var oSt = that._mSessionMessages && that._mSessionMessages[oLocal.SessionId];
+                                                if (oSt && oSt.pendingCombo && !mSeen[oLocal.SessionId]) {
+                                                        aRows.unshift(oLocal);
+                                                }
+                                        });
                                         fnDone(aRows, aRows.length > iN);
                                 }).catch(function () {
                                         fnDone(that._localSessions(sMode, sQ), false);
@@ -3285,6 +3307,8 @@ sap.ui.define([
                                 }).addStyleClass("sessionItem sessGroupItem sessGroup-" + (o._gkey || ""));
                         }
                         var bAgent = o.Mode === "AGENT";
+                        var oState = this._mSessionMessages && this._mSessionMessages[o.SessionId];
+                        var bPendingCombo = !!(oState && oState.pendingCombo);
                         // 20261104：定时任务的专属会话 = 时钟图标；有新结果 = 未读点
                         var oSched = bAgent && this._scSessInfo ? this._scSessInfo(o.SessionId) : null;
                         var sKind = SessionGroups.kind(o, !!oSched);
@@ -3310,6 +3334,7 @@ sap.ui.define([
                         var oPin = new Button({
                                 icon: o.Pinned === "X" ? "sap-icon://pushpin-on" : "sap-icon://pushpin-off",
                                 type: "Transparent",
+                                enabled: !bPendingCombo,
                                 tooltip: oRB.getText(o.Pinned === "X" ? "sessUnpin" : "sessPin"),
                                 press: this.onPinSession.bind(this)
                         }).addStyleClass("sessPinBtn" + (o.Pinned === "X" ? " pinned" : ""));
@@ -3320,6 +3345,7 @@ sap.ui.define([
                         var oRename = new Button({
                                 icon: "sap-icon://edit",
                                 type: "Transparent",
+                                enabled: !bPendingCombo,
                                 tooltip: oRB.getText("sessRename"),
                                 press: this.onRenameSession.bind(this)
                         });
@@ -3354,7 +3380,7 @@ sap.ui.define([
                         // 20261025：双击标题就地改名（按钮区里的双击不算）
                         var that = this;
                         oItem.attachBrowserEvent("dblclick", function (oEv) {
-                                if (oEv.target && oEv.target.closest && oEv.target.closest(".sessActions, .sessRenameInput")) {
+                                if (bPendingCombo || (oEv.target && oEv.target.closest && oEv.target.closest(".sessActions, .sessRenameInput"))) {
                                         return;
                                 }
                                 that._startInlineRename(o.SessionId);
@@ -3488,10 +3514,18 @@ sap.ui.define([
                                         if (that._oPendingDel === oPend) {
                                                 that._oPendingDel = null;
                                         }
-                                        ChatService.deleteSession(sSid).then(function () {
+                                        var oState = that._mSessionMessages && that._mSessionMessages[sSid];
+                                        var bLocalDraft = oState && oState.pendingCombo && !oState.messages.some(function (m) { return m.role === "user"; });
+                                        var pDelete = bLocalDraft ? Promise.resolve() : ChatService.deleteSession(sSid);
+                                        pDelete.then(function () {
                                                 delete that._mDelHidden[sSid];
                                                 that._forgetSession(sSid);
-                                                that._refreshSessions();
+                                                if (bLocalDraft) {
+                                                        that._aAllSessions = (that._aAllSessions || []).filter(function (s) { return s.SessionId !== sSid; });
+                                                        that._applySessionFilter();
+                                                } else {
+                                                        that._refreshSessions();
+                                                }
                                         }).catch(function (oErr) {
                                                 // 没删成：这一行放回来
                                                 delete that._mDelHidden[sSid];
@@ -3540,25 +3574,28 @@ sap.ui.define([
                 _ensureSessionEntry: function (sSid, sFirstText, sMode, sAgentType, sStatus) {
                         var oSessionModel = this.getView().getModel("session");
                         var aSessions = oSessionModel.getProperty("/sessions") || [];
-                        var oExist = aSessions.filter(function (s) { return s.SessionId === sSid; })[0];
+                        var fnSame = function (s) { return s.SessionId === sSid; };
+                        var oExist = (this._aAllSessions && this._aAllSessions.filter(fnSame)[0]) || aSessions.filter(fnSame)[0];
                         if (!oExist) {
-                                aSessions.unshift({
+                                var oNew = {
                                         SessionId: sSid,
                                         Title: sFirstText.length > 24 ? sFirstText.substring(0, 24) + "…" : sFirstText,
                                         ChangedAt: "",
                                         Mode: sMode === "AGENT" ? "AGENT" : "CHAT",
                                         AgentType: sMode === "AGENT" ? (sAgentType || "GENERAL") : "",
                                         Status: sStatus || "IDLE"
-                                });
+                                };
+                                aSessions.unshift(oNew);
                                 // V12：同步进全量缓存（切换模式后仍可见）
                                 if (this._aAllSessions) {
-                                        this._aAllSessions.unshift(Object.assign({}, aSessions[0]));
+                                        this._aAllSessions.unshift(Object.assign({}, oNew));
                                         this._applySessionFilter();   // 20261108：重新分组，新会话落在「今天」下面
                                 } else {
                                         oSessionModel.setProperty("/sessions", aSessions);
                                 }
                         } else if (sStatus) {
                                 oExist.Status = sStatus;
+                                aSessions.filter(fnSame).forEach(function (s) { s.Status = sStatus; });
                         }
                         oSessionModel.setProperty("/currentId", sSid);
                         this._syncSessionHighlight();

@@ -21,7 +21,7 @@ sap.ui.define([
          *    没有结果号的表（数据分析 SQL 结果、回答里的表格）刷新后不保留数据
          *  · 20261031 二期「交给模型分析」（设计：功能计划书/组合分析/01-二期方案 V1.1）：确认卡 → 新开
          *    「组合分析」会话 → ComboCreate（只提交组合方式 / 关联列 / 来源结果号 / 汇总列，后端在全量
-         *    存储行上重新组合并登记成 COMBO_RESULT）→ 插入组合结果卡 → 以它为聚焦结果自动发分析问题。
+         *    存储行上重新组合并登记成 COMBO_RESULT）→ 插入组合结果卡 → 带着聚焦结果编辑提问草稿。
          *    后端没部署（SEGW 没有 ComboCreate）时不显示按钮，一期功能照旧
          * 方法名统一 _cbx 前缀。
          * =====================================================================
@@ -193,6 +193,7 @@ sap.ui.define([
                         if (c.items.length > 1) {
                                 c.keys[it.id] = ComboData.suggestKeys(this._cbxDs(c.items[0]), oDs);
                         }
+                        c.prepared = null;
                         c.open = true;
                         this._cbxChanged(true);
                         this._cbxFlash(it.id);
@@ -207,6 +208,7 @@ sap.ui.define([
                         c.items.splice(i, 1);
                         delete c.keys[sId];
                         c.charts = c.charts.filter(function (ch) { return ch.src !== sId; });
+                        c.prepared = null;
                         if (i === 0) {
                                 this._cbxResetKeys();
                         }
@@ -221,6 +223,7 @@ sap.ui.define([
                                 return;
                         }
                         c.items.unshift(c.items.splice(i, 1)[0]);
+                        c.prepared = null;
                         this._cbxResetKeys();
                         this._cbxChanged(true);
                 },
@@ -316,7 +319,7 @@ sap.ui.define([
                         var c = this._cbx();
                         var n = c.items.length;
                         var bDrag = !!this._oCbxDrag;
-                        var sState = c.open || bDrag ? "cbxOpen" : (n ? "cbxRail" : "cbxHidden");
+                        var sState = c.open || bDrag ? "cbxOpen" : (n || c.prepared ? "cbxRail" : "cbxHidden");
                         oRoot.className = "cbx " + sState + (bDrag ? " cbxDragging" : "");
                         var oBtn = this.byId("comboToggle");
                         if (oBtn) {
@@ -329,7 +332,7 @@ sap.ui.define([
                         }
                         if (sState === "cbxRail") {
                                 oRoot.innerHTML = '<button type="button" class="cbxRailBtn" data-cact="open" title="展开组合分析">' +
-                                        '<span class="cbxIco">' + ICON.stack + '</span><span class="cbxRailNum">' + n + "</span>" +
+                                        '<span class="cbxIco">' + ICON.stack + '</span>' + (n ? '<span class="cbxRailNum">' + n + "</span>" : "") +
                                         '<span class="cbxRailTxt">组合分析</span></button>';
                                 return;
                         }
@@ -404,7 +407,7 @@ sap.ui.define([
                                 s += this._cbxPreviewHtml(oRes);
                         }
                         s += this._cbxChartsHtml(oRes);
-                        if (n) {
+                        if (n || c.sending || c.prepared) {
                                 s += this._cbxSendHtml(oRes);
                         }
                         s += "</div>";
@@ -558,6 +561,16 @@ sap.ui.define([
                                         that._cbxChange(oEl);
                                 }
                         });
+                        oRoot.addEventListener("input", function (e) {
+                                var oEl = e.target;
+                                if (oEl && oEl.getAttribute && oEl.getAttribute("data-cin") === "draft") {
+                                        var c = that._cbx();
+                                        c.draft = oEl.value || "";
+                                        c.draftEdited = true;
+                                        var oReset = oRoot.querySelector('[data-cact="draft-reset"]');
+                                        if (oReset) { oReset.style.display = ""; }
+                                }
+                        });
                         var fnOurs = function (e) {
                                 var t = e.dataTransfer && e.dataTransfer.types;
                                 return !!t && Array.prototype.indexOf.call(t, DRAG_TYPE) >= 0;
@@ -663,6 +676,11 @@ sap.ui.define([
                                 c.charts = [];
                                 c.modeAuto = true;
                                 c.mode = "";
+                                c.confirm = false;
+                                c.prepared = null;
+                                c.sendErr = "";
+                                c.draft = "";
+                                c.draftEdited = false;
                                 this._cbxChanged(true);
                                 return;
                         case "remove":
@@ -677,14 +695,17 @@ sap.ui.define([
                         case "mode":
                                 c.mode = oBtn.getAttribute("data-mode");
                                 c.modeAuto = false;
+                                c.prepared = null;
                                 this._cbxChanged(true);
                                 return;
                         case "keyadd":
                                 (c.keys[sId] = c.keys[sId] || []).push({ a: 0, b: 0 });
+                                c.prepared = null;
                                 this._cbxChanged(true);
                                 return;
                         case "keydel":
                                 (c.keys[sId] || []).splice(parseInt(oBtn.getAttribute("data-j"), 10), 1);
+                                c.prepared = null;
                                 this._cbxChanged(true);
                                 return;
                         case "ask":
@@ -697,8 +718,20 @@ sap.ui.define([
                                 c.sendErr = "";
                                 this._cbxRender();
                                 return;
-                        case "send":
-                                this._cbxSend();
+                        case "draft-reset":
+                                c.draft = "";
+                                c.draftEdited = false;
+                                this._cbxRender();
+                                return;
+                        case "prepare":
+                                this._cbxPrepare();
+                                return;
+                        case "edit-draft":
+                                this._cbxEditDraft();
+                                return;
+                        case "drop-prepared":
+                                c.prepared = null;
+                                this._cbxRender();
                                 return;
                         }
                         oRes = this._cbxResult();
@@ -752,6 +785,7 @@ sap.ui.define([
                 _cbxChange: function (oEl) {
                         var c = this._cbx();
                         var sKind = oEl.getAttribute("data-cch");
+                        c.prepared = null;
                         if (sKind === "grp") {
                                 c.groupBy = c.groupBy || ["", ""];
                                 c.groupBy[parseInt(oEl.getAttribute("data-j"), 10) || 0] = oEl.value || "";
@@ -821,6 +855,12 @@ sap.ui.define([
                         if (!this._bCbxModel) {
                                 return '<div class="cbxFoot">组合只在本页计算，数据不会发给模型。</div>';
                         }
+                        if (c.prepared) {
+                                var sReadyLabel = (c.prepared.result && c.prepared.result.label) || (c.prepared.spec && c.prepared.spec.title) || "组合结果";
+                                return '<div class="cbxSend"><div class="cbxNote">「' + esc(sReadyLabel) + '」已组合就绪，打开后可在底部对话框继续修改再发送。</div>' +
+                                        '<div class="cbxActs"><button type="button" class="dtBtn dtPrimary" data-cact="edit-draft">打开草稿</button>' +
+                                        '<button type="button" class="dtBtn" data-cact="drop-prepared">放弃</button></div></div>';
+                        }
                         if (c.sending) {
                                 return '<div class="cbxSend"><button type="button" class="dtBtn dtPrimary cbxSendBtn" disabled>' +
                                         '<span class="cbxSpin"></span>正在组合…</button>' +
@@ -831,16 +871,29 @@ sap.ui.define([
                                 return '<div class="cbxSend"><button type="button" class="dtBtn dtPrimary cbxSendBtn" data-cact="ask"' +
                                         (sBlock ? " disabled" : "") + ">交给模型分析</button>" +
                                         '<div class="cbxNote' + (sBlock ? " cbxWarn" : "") + '">' +
-                                        esc(sBlock || "会新开一个「组合分析」会话：后端在全部存储数据上重新组合，再把统计、汇总和部分明细发给模型。") +
+                                        esc(sBlock || "可先自由编辑提问内容，生成组合后填入对话框，由你确认再发送。") +
                                         "</div></div>";
                         }
                         return this._cbxConfirmHtml(oRes, sBlock);
+                },
+
+                _cbxDefaultDraft: function (oSpec) {
+                        var sKeys = (oSpec.keyLabels || []).length ? "，按 " + oSpec.keyLabels.join("、") + " 对上" : "";
+                        var sMode = { APPEND: "追加", JOIN: "关联", SIDE: "并排" }[oSpec.mode] || "";
+                        return "请分析这份组合数据（" + oSpec.sources.length + " 份结果" + sMode + sKeys + "），说说主要发现和值得注意的地方。";
+                },
+
+                _cbxEffectiveDraft: function (oSpec) {
+                        var c = this._cbx();
+                        return c.draftEdited ? String(c.draft || "") : this._cbxDefaultDraft(oSpec);
                 },
 
                 _cbxConfirmHtml: function (oRes, sBlock) {
                         var c = this._cbx();
                         var aG = this._cbxGroupCols(oRes);
                         var aSel = c.groupBy || ["", ""];
+                        var oSpec = this._cbxSpec(oRes);
+                        var sDraft = this._cbxEffectiveDraft(oSpec);
                         var fnOpts = function (sSel, bOptional) {
                                 return '<option value="">' + (bOptional ? "（不用）" : "自动选") + "</option>" +
                                         aG.map(function (g) {
@@ -848,7 +901,7 @@ sap.ui.define([
                                         }).join("");
                         };
                         var sMode = { append: "追加（上下拼）", join: "关联（以第一份为主表）", side: "并排（不合并，按「来源」分开汇总）" }[oRes.mode] || "";
-                        var s = '<div class="cbxConfirm"><div class="cbxSecTitle">确认交给模型分析</div>' +
+                        var s = '<div class="cbxConfirm"><div class="cbxSecTitle">准备分析</div>' +
                                 '<div class="cbxCfRow"><span class="cbxCfK">组合方式</span><span>' + esc(sMode) + "</span></div>" +
                                 '<div class="cbxCfRow"><span class="cbxCfK">来源</span><span class="cbxCfList">' +
                                 oRes.items.map(function (it, i) {
@@ -860,12 +913,14 @@ sap.ui.define([
                                 '<div class="cbxCfRow"><span class="cbxCfK">汇总维度</span><span class="cbxCfSel">' +
                                 '<select class="cbxSel" data-cch="grp" data-j="0" title="按哪一列分组汇总">' + fnOpts(aSel[0], false) + "</select>" +
                                 '<select class="cbxSel" data-cch="grp" data-j="1" title="第二个分组列（可选）">' + fnOpts(aSel[1], true) + "</select></span></div>" +
-                                '<div class="cbxNote">发给模型：后端统计 + 按所选列的分组汇总（最多 50 组）+ 第一个数值列最大、最小各 10 行；' +
-                                "组合后不超过 200 行时直接发全部明细。数字都由后端在全部存储数据上算，页面预览只用了已取回的行。</div>";
+                                '<div class="cbxCfDraft"><div class="cbxCfDraftHead"><span class="cbxCfK">提问草稿</span>' +
+                                '<button type="button" class="cbxLink" data-cact="draft-reset"' + (c.draftEdited ? "" : ' style="display:none"') + '>恢复默认</button></div>' +
+                                '<textarea class="cbxDraftInput" rows="3" data-cin="draft" placeholder="输入想让模型分析的问题…">' + esc(sDraft) + "</textarea></div>" +
+                                '<div class="cbxNote">点击下方按钮后不会直接发给模型：后端先在全部存储数据上生成组合结果，再把提问草稿填入新会话输入框，你还可以继续修改后再发送。</div>';
                         if (c.sendErr) {
                                 s += '<div class="cbxTrunc"><div>' + esc(c.sendErr) + "</div></div>";
                         }
-                        s += '<div class="cbxActs"><button type="button" class="dtBtn dtPrimary" data-cact="send"' + (sBlock ? " disabled" : "") + ">发送</button>" +
+                        s += '<div class="cbxActs"><button type="button" class="dtBtn dtPrimary" data-cact="prepare"' + (sBlock ? " disabled" : "") + ">生成组合并去对话</button>" +
                                 '<button type="button" class="dtBtn" data-cact="askno">取消</button></div>';
                         if (sBlock) {
                                 s += '<div class="cbxNote cbxWarn">' + esc(sBlock) + "</div>";
@@ -878,6 +933,19 @@ sap.ui.define([
                         var c = this._cbx();
                         var aIt = oRes.items;
                         var sJoin = oRes.mode === "join" ? " × " : " + ";
+                        var aBaseCols = (aIt[0] && aIt[0].ds && aIt[0].ds.columns) || [];
+                        var aKeyLabels = [];
+                        if (oRes.mode === "join") {
+                                aIt.slice(1).forEach(function (it) {
+                                        (c.keys[it.id] || []).forEach(function (p) {
+                                                if (!aBaseCols[p.a]) { return; }
+                                                var sLbl = ComboData.label(aBaseCols[p.a], p.a);
+                                                if (sLbl && aKeyLabels.indexOf(sLbl) < 0) {
+                                                        aKeyLabels.push(sLbl);
+                                                }
+                                        });
+                                });
+                        }
                         return {
                                 mode: String(oRes.mode || "side").toUpperCase(),
                                 inner: oRes.mode === "join" && !!c.inner,
@@ -887,26 +955,26 @@ sap.ui.define([
                                         if (k === 0 || oRes.mode !== "join") {
                                                 return null;
                                         }
+                                        var aCols = (it.ds && it.ds.columns) || [];
                                         return (c.keys[it.id] || []).map(function (p) {
-                                                var ca = aIt[0].ds.columns[p.a], cb = it.ds.columns[p.b];
+                                                var ca = aBaseCols[p.a], cb = aCols[p.b];
                                                 return ca && cb ? { a: ca.name, b: cb.name } : null;
                                         }).filter(Boolean);
                                 }),
                                 groupBy: (c.groupBy || []).filter(Boolean),
-                                // 只给提问文字用（后端不读）：关联列的标题
-                                keyLabels: oRes.mode !== "join" ? [] : (c.keys[(aIt[1] || {}).id] || []).map(function (p) {
-                                        return ComboData.label(aIt[0].ds.columns[p.a], p.a);
-                                })
+                                // 只给提问文字用（后端不读）：所有关联涉及的主表列标题（去重）
+                                keyLabels: aKeyLabels
                         };
                 },
 
-                /** 发送：后端组合并登记 → 切到新的「组合分析」会话 → 插入组合结果卡 → 自动提问 */
-                _cbxSend: function () {
+                /** 后端组合并登记，准备好结果卡和提问草稿。 */
+                _cbxPrepare: function () {
                         var that = this;
                         var c = this._cbx();
                         var oChat = this.getView().getModel("chat");
+                        if (c.sending || c.prepared) { return; }
                         var oRes = this._cbxResult();
-                        if (c.sending || this._cbxSendBlock(oRes)) {
+                        if (this._cbxSendBlock(oRes)) {
                                 return;
                         }
                         if (oChat.getProperty("/busy")) {
@@ -914,46 +982,74 @@ sap.ui.define([
                                 return;
                         }
                         var oSpec = this._cbxSpec(oRes);
+                        var sDraft = this._cbxEffectiveDraft(oSpec).trim() || this._cbxDefaultDraft(oSpec);
                         var sNew = this._newSessionId();
+                        var oFrom = oChat.getProperty("/currentSession");
                         c.sending = true;
                         c.sendErr = "";
                         this._cbxRender();
-                        ChatService.comboCreate({ sessionId: sNew, spec: oSpec, clientRequestId: this._newSessionId() }).then(function (oCr) {
+                        return ChatService.comboCreate({ sessionId: sNew, spec: oSpec, clientRequestId: this._newSessionId() }).then(function (oCr) {
+                                if (that._oCombo !== c) { return; }
                                 c.sending = false;
                                 c.confirm = false;
-                                that._cbxRender();
-                                that._cbxOpenSession(sNew, oCr, oSpec);
+                                c.draft = "";
+                                c.draftEdited = false;
+                                c.prepared = { sessionId: sNew, result: oCr, spec: oSpec, draft: sDraft };
+                                if (oChat.getProperty("/currentSession") === oFrom && !oChat.getProperty("/busy")) {
+                                        that._cbxEditDraft();
+                                } else {
+                                        that._cbxRender();
+                                }
                         }).catch(function (e) {
+                                if (that._oCombo !== c) { return; }
                                 c.sending = false;
                                 c.sendErr = (e && e.message) || String(e);
                                 that._cbxRender();
                         });
                 },
 
-                _cbxOpenSession: function (sNew, oCr, oSpec) {
+                _cbxEditDraft: function () {
+                        var c = this._cbx();
+                        var oPrepared = c.prepared;
+                        if (!oPrepared) { return; }
+                        if (this.getView().getModel("chat").getProperty("/busy")) {
+                                MessageToast.show(this._rb().getText("busyWait"));
+                                return;
+                        }
+                        c.prepared = null;
+                        c.open = false;
+                        this._cbxChanged(true);
+                        this._cbxOpenSession(oPrepared.sessionId, oPrepared.result, oPrepared.spec, oPrepared.draft);
+                },
+
+                _cbxOpenSession: function (sNew, oCr, oSpec, sCustomDraft) {
+                        var that = this;
                         var oChat = this.getView().getModel("chat");
+                        var sQ = sCustomDraft !== undefined ? sCustomDraft : this._cbxDefaultDraft(oSpec);
                         this._sStreamToken = "";
                         oChat.setProperty("/workspaceMode", "AGENT");
-                        this._setSessionContext({ id: sNew, mode: "AGENT", agentType: "AUTO", status: "IDLE" });
-                        this.getView().getModel("session").setProperty("/currentId", sNew);
-                        this.getView().getModel("session").setProperty("/title", "");
-                        oChat.setProperty("/messages", []);
+                        this._setSessionContext({ id: sNew, mode: "AGENT", agentType: "AUTO", status: "IDLE", draft: sQ });
+                        this._sessionMessageState(sNew).pendingCombo = true;
+                        this._aAllSessions = this._aAllSessions || [];
+                        this._ensureSessionEntry(sNew, oCr.label || oSpec.title || "组合分析", "AGENT", "AUTO", "IDLE");
                         this._setViewLayout(true);
                         this._applyWorkspaceChrome();
                         if (this._applySessionFilter) {
                                 this._applySessionFilter();
                         }
-                        oCr.artifactId = oCr.artifactId || "";
                         this._cbxPushResult(oCr, sNew);
                         this._mFocusArt = this._mFocusArt || {};
-                        this._mFocusArt[sNew] = oCr.artifactId;
-                        var sKeys = (oSpec.keyLabels || []).length ? "，按 " + oSpec.keyLabels.join("、") + " 对上" : "";
-                        var sMode = { APPEND: "追加", JOIN: "关联", SIDE: "并排" }[oSpec.mode] || "";
-                        var sQ = "请分析这份组合数据（" + oSpec.sources.length + " 份结果" + sMode + sKeys + "），说说主要发现和值得注意的地方。";
-                        this._executeSend({
-                                mode: "AGENT", agentType: "AUTO", displayText: sQ,
-                                meta: "", question: sQ, keepInput: true
-                        });
+                        this._mFocusArt[sNew] = oCr.artifactId || "";
+                        setTimeout(function () {
+                                var oInput = that.byId("msgInput");
+                                if (!oInput || oChat.getProperty("/currentSession/id") !== sNew) { return; }
+                                oInput.focus();
+                                var oDom = oInput.getFocusDomRef && oInput.getFocusDomRef();
+                                if (oDom && typeof oDom.setSelectionRange === "function") {
+                                        var nLen = (oDom.value || "").length;
+                                        oDom.setSelectionRange(nLen, nLen);
+                                }
+                        }, 60);
                 },
 
                 /**
@@ -1100,6 +1196,7 @@ sap.ui.define([
                                 c.items = [itSrc, itTgt].concat(aRest);
                                 c.mode = "join";
                                 c.modeAuto = false;
+                                c.prepared = null;
                                 that._cbxResetKeys();
                                 var iA = ComboData.label ? (oSrcDs.columns || []).map(function (col, i) { return ComboData.label(col, i); }).indexOf(r.srcCol) : -1;
                                 if (iA < 0) {

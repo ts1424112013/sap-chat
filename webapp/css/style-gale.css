@@ -1832,6 +1832,14 @@ body, body.sapUiBody { background: var(--bg) !important; }
 .cbxCfList > span { overflow: hidden; text-overflow: ellipsis; }
 .cbxCfSel { display: flex; gap: .35rem; flex-wrap: wrap; min-width: 0; }
 .cbxCfSel .cbxSel { max-width: 8.5rem; }
+.cbxCfDraft { display: flex; flex-direction: column; gap: .3rem; }
+.cbxCfDraftHead { display: flex; align-items: center; justify-content: space-between; font-size: .74rem; }
+.cbxDraftInput {
+        width: 100%; box-sizing: border-box; resize: vertical; min-height: 3.8rem; max-height: 9rem;
+        padding: .45rem .55rem; border: 1px solid var(--line); border-radius: 8px;
+        background: var(--surface); color: var(--text); font: inherit; font-size: .76rem; line-height: 1.5;
+}
+.cbxDraftInput:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 
 /* 组合结果卡下方的来源清单（消息区） */
 .cbxCard { margin: .5rem 0 .25rem; padding: .6rem .8rem; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); display: flex; flex-direction: column; gap: .35rem; }
