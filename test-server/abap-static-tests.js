@@ -1369,7 +1369,7 @@ console.log('\n[21] 报表接力：REPORT_RELAY V1.0 / ROUTER V1.0.9 / REGISTRY 
     /^\* V15\.25 20261108/m.test(agRaw2) && /brun_cfg\( 'BROWSER_ADT_ON' \) = 'X' AND line_exists\( lt_doms\[ table_line = zcl_ai_domain_cards=>gc_dom_code \] \)/.test(bs) &&
     /AUTHORITY-CHECK OBJECT 'S_DEVELOP'[\s\S]*?ID 'ACTVT'\s+FIELD '03'/.test(bs) && /brun_cfg\( 'BROWSER_ADT_USERS' \)/.test(bs) &&
     /strlen\( lv_tools_csv \) \+ strlen\( gc_adt_tools \) \+ 1 <= 1000/.test(bs) && /es_start-adt\s+= lv_adt/.test(bs) &&
-    bs.indexOf("brun_cfg( 'BROWSER_ADT_ON' )") < bs.indexOf('ls_run-tools      = lv_tools_csv') &&
+    bs.indexOf("brun_cfg( 'BROWSER_ADT_ON' )") < bs.search(/ls_run-tools\s+= lv_tools_csv/) &&
     /gc_adt_tools TYPE string VALUE `adt_search,adt_read_source,adt_structure,adt_where_used,adt_package,adt_syntax_check`/.test(ag2));
   check('V15.25：browser_audit 报备 = 运行号校验 + 只认清单里的 adt_ 工具 + 计入工具次数（超限 429）+ 写 ZAI_BSTEP KIND = ADT（序号 1000 + 次数）；回填只改本人本运行的 ADT 行',
     bau && /brun_get\(/.test(bau) && /lv_tool\(4\) <> 'adt_'/.test(bau) && /\|,\{ ls_run-tools \},\| NS \|,\{ lv_tool \},\|/.test(bau) &&
@@ -1597,44 +1597,32 @@ console.log('\n[21] 报表接力：REPORT_RELAY V1.0 / ROUTER V1.0.9 / REGISTRY 
     /to_upper\( condense\( ls_p-display_label \) \) = lv_kname/.test(cpM));
 }
 
-// ---------- SAP Agent 问题范围检查 ----------
+// ---------- SAP 服务范围提示 ----------
 {
-  console.log('\n[Agent 问题范围] 两条入口在业务执行前判断范围');
+  console.log('\n[SAP 服务范围] 正式模型使用统一系统提示');
   const scope = methodOf(ag, 'check_question_scope');
   const browserStart = methodOf(ag, 'browser_start');
-  const browserFinish = methodOf(ag, 'browser_finish');
-  const legacyGate = agAnalyze.indexOf('check_question_scope(');
-  const browserGate = browserStart.indexOf('check_question_scope(');
-  check('原 Agent 在任务、报表和正式模型调用之前收口',
-    legacyGate > agAnalyze.indexOf('ensure_agent_session(') &&
-    /IF ls_scope-answer IS NOT INITIAL\.[\s\S]*?finish_det\([\s\S]*?iv_answer\s+= ls_scope-answer[\s\S]*?RETURN\.\s*ENDIF\./.test(agAnalyze) &&
-    ['zcl_ai_task_service=>task_enabled(', 'zcl_ai_fiori_report_service=>agent_turn(', 'zcl_ai_llm_client=>chat(']
-      .every(next => agAnalyze.indexOf(next) > legacyGate));
-  check('浏览器 Agent 在报表、工具之前收口，返回空工具清单和已结束的运行号',
-    browserGate > browserStart.indexOf('ensure_agent_session(') &&
-    ['zcl_ai_fiori_report_service=>agent_turn(', 'zcl_ai_tool_registry=>get_tools_for_domain(']
-      .every(next => browserStart.indexOf(next) > browserGate) &&
-    /IF ls_scope-answer IS NOT INITIAL\.[\s\S]*?browser_finish\([\s\S]*?IF ev_error IS NOT INITIAL\.\s*RETURN\.\s*ENDIF\.[\s\S]*?es_start-tools_json = `\[\]`\.[\s\S]*?es_start-answer\s+= ls_scope-answer\.\s*RETURN\./.test(browserStart) &&
-    /UPDATE zai_brun SET status = @lv_status/.test(browserFinish) && /IF es_run-status <> 'RUNNING'/.test(methodOf(ag, 'brun_get')));
-  check('范围判断仅接受完整的 ALLOW，规范化大小写/标点，支持应急开关与目录直通，且 get_recent_ctx 符合 7.50 Open SQL',
-    /brun_cfg\( 'SCOPE_CHECK_OFF' \) = 'X'/.test(scope) &&
-    /选择报表/.test(scope) &&
-    /IF lv_error IS NOT INITIAL OR lv_finish = 'length'\.\s*RETURN\./.test(scope) &&
-    /to_upper\(/.test(scope) &&
-    /WHEN 'ALLOW'\.\s*CLEAR rs_scope-answer\./.test(scope) &&
-    /WHEN 'DECLINE'\./.test(scope) && /WHEN 'CLARIFY'\./.test(scope) &&
-    /iv_include_failed = abap_true/.test(scope) &&
-    !/OR\s+@iv_include_failed\s*=/.test(methodOf(ag, 'get_recent_ctx')) &&
-    /WHERE artifact_id = @iv_focus_artifact_id AND owner = @sy-uname\s+AND session_id = @iv_session_id AND status = 'AVAILABLE'/.test(scope));
-  check('原 Agent 审计范围判断调用，浏览器按实际调用次数计入运行预算',
-    /ev_usage\s+= rs_scope-usage/.test(scope) && /iv_kind\s+= `SCOPE`/.test(scope) &&
-    /DATA\(lt_llm_calls\) = ls_scope-calls\./.test(agAnalyze) &&
-    Array.from(agAnalyze.matchAll(/finish_det\([\s\S]*?IMPORTING es_result/g)).every(([call]) => /it_calls\s+= ls_scope-calls/.test(call)) &&
-    /ls_run-model_calls = lines\( ls_scope-calls \)\./.test(browserStart) && /es_start-max_model\s+= .* - ls_run-model_calls\./.test(browserStart));
-  const chatSrc = read('ZCL_AI_CHAT_SERVICE.abap');
-  check('对话模式 ZCL_AI_CHAT_SERVICE 复用范围检查与系统策略',
-    /zcl_ai_agent_service=>check_question_scope\(/.test(methodOf(chatSrc, 'analyze')) &&
-    /zcl_ai_agent_service=>gc_scope_policy/.test(methodOf(chatSrc, 'build_system_prompt')));
+  const protocol = methodOf(ag, 'build_protocol_prompt');
+  const chatSrc = codeOnly(read('ZCL_AI_CHAT_SERVICE.abap'));
+  const chatAnalyze = methodOf(chatSrc, 'analyze');
+  const chatPrompt = methodOf(chatSrc, 'build_system_prompt');
+  const policy = (ag.match(/CONSTANTS gc_scope_policy TYPE string VALUE([\s\S]*?)\.\s+TYPES:/) || [])[1] || '';
+  check('对话、原 Agent、浏览器 Agent 的正式系统提示引用同一 SAP 范围',
+    /gc_scope_policy/.test(browserStart) && /gc_scope_policy/.test(protocol) &&
+    /zcl_ai_agent_service=>gc_scope_policy/.test(chatPrompt) &&
+    /ls_msg-content = build_system_prompt\( \)/.test(chatAnalyze) &&
+    /ls_msg-content = build_protocol_prompt\(/.test(agAnalyze));
+  check('模型被要求简短拒答无关问题，混合请求只处理 SAP 部分，原 Agent 保持 JSON 协议',
+    /我只回答 SAP 相关问题/.test(policy) && /不回答该问题，不调用工具/.test(policy) &&
+    /混合请求只处理 SAP 部分/.test(policy) && /范围外的请求也按下方 JSON 协议用 action=final 返回/.test(protocol));
+  check('三条入口取消前置范围判定，旧方法仅保留空返回以兼容分批激活',
+    [agAnalyze, browserStart, chatAnalyze].every(method => !/check_question_scope\(|ls_scope\b/.test(method)) &&
+    /^\s*METHOD check_question_scope\.\s*CLEAR rs_scope\.\s*ENDMETHOD\.\s*$/i.test(scope) &&
+    !/SCOPE_CHECK_OFF|lc_president_question/.test(ag));
+  check('浏览器保持完整的正式模型调用额度，原 Agent 记录正式调用用量',
+    /es_start-max_model\s*= read_cfg_int\( iv_key = 'BRUN_MAX_MODEL' iv_default = 100 iv_min = 5 iv_max = 200 \)\./.test(browserStart) &&
+    /DATA lt_llm_calls TYPE tt_llm_call\./.test(agAnalyze) &&
+    /it_calls\s*= lt_llm_calls/.test(agAnalyze));
 }
 
 console.log('\n' + (fail === 0 ? '全部通过: ' + pass + ' 项' : '失败: ' + fail + ' 项 / 通过: ' + pass + ' 项'));
