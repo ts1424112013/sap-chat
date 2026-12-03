@@ -8,6 +8,7 @@
     "start:no-open": "ui5 serve --port 8080",
     "prebuild": "node scripts/build-lingxi-assets.js && node scripts/build-builtin-skills.js",
     "build": "ui5 build --all --clean-dest",
+    "postbuild": "node scripts/stamp-frontend.js",
     "build:deploy": "node scripts/build-deploy-slim.js --zip"
   },
   "engines": {

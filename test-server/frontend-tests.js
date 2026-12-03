@@ -10,8 +10,10 @@
  *   思考模式（20261029：思考设置解析 / 保存、回答开头 <think> 块拆分、演示对话带思考）。
  */
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const vm = require('vm');
+const { stampFrontend } = require('../scripts/stamp-frontend');
 
 const WEBAPP = path.join(__dirname, '../webapp');
 
@@ -110,6 +112,43 @@ function check(name, cond, detail) {
 const countOf = (s, sub) => s.split(sub).length - 1;
 
 (async () => {
+  console.log('\n━━ 前端部署版本');
+  const entry = fs.readFileSync(path.join(WEBAPP, 'index.html'), 'utf8');
+  const bootstrap = entry.match(/<script>([\s\S]*?document\.write[\s\S]*?)<\/script>/)[1];
+  const bootstrapHtml = (pathname) => {
+    let html = '';
+    vm.runInNewContext(bootstrap, { window: { location: { pathname } }, document: { write: (text) => { html += text; } } });
+    return html;
+  };
+  check('只在 SAPUI5 仓库地址打开应用时启用 SAP 缓存索引',
+    /data-sap-ui-appCacheBuster="\.\/"/.test(bootstrapHtml('/sap/bc/ui5_ui5/sap/zai_chat/index.html')) &&
+    !/appCacheBuster/i.test(bootstrapHtml('/index.html')) &&
+    !/appCacheBuster/i.test(bootstrapHtml('/sap/bc/bsp/sap/zai_chat/index.html')));
+  const releaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lingxi-build-test-'));
+  try {
+    const direct = [...entry.matchAll(/^\s*<(?:link|script)\b[^<>]*\b(?:src|href)="([^"?]+)"/gm)].map(match => match[1]);
+    for (const file of ['index.html', 'Component-preload.js', ...direct]) {
+      const target = path.join(releaseDir, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, file === 'index.html' ? entry : file);
+    }
+    const stampedEntry = () => fs.readFileSync(path.join(releaseDir, 'index.html'), 'utf8');
+    const versionOf = (html, file) => html.split(file + '?v=')[1]?.split('"')[0];
+    const build = stampFrontend(releaseDir);
+    const first = stampedEntry();
+    check('每个入口静态资源带内容版本，同一份构建重复包装得到相同版本',
+      direct.every(file => /^[a-f0-9]{16}$/.test(versionOf(first, file))) &&
+      stampFrontend(releaseDir) === build && stampedEntry() === first);
+    fs.appendFileSync(path.join(releaseDir, 'config.js'), 'changed');
+    const changed = stampFrontend(releaseDir);
+    const second = stampedEntry();
+    check('发布前修改配置后更新入口版本和配置 URL，其它入口资源保留原 URL',
+      changed !== build && versionOf(first, 'config.js') !== versionOf(second, 'config.js') &&
+      direct.filter(file => file !== 'config.js').every(file => versionOf(first, file) === versionOf(second, file)));
+  } finally {
+    fs.rmSync(releaseDir, { recursive: true, force: true });
+  }
+
   const Formatter = load('zai/chat/utils/Formatter');
   const TraceService = load('zai/chat/service/TraceService');
   const ChartRenderer = load('zai/chat/utils/ChartRenderer');

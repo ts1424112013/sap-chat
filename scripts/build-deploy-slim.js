@@ -16,6 +16,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const { stampFrontend } = require('./stamp-frontend');
 
 const root = path.resolve(__dirname, '..');
 const args = parseArgs(process.argv.slice(2));
@@ -153,6 +154,7 @@ for (const lib of libs) {
 }
 const missing = required.filter(f => !fs.existsSync(path.join(outDir, f)));
 if (missing.length) fail('精简包缺少必需文件:\n  ' + missing.join('\n  '));
+const build = stampFrontend(outDir);
 
 /* ---------- 打 zip（文件直接放在 zip 根目录） ---------- */
 let zipPath = '';
@@ -165,6 +167,7 @@ if (args.zip) {
 /* ---------- 汇总 ---------- */
 const mb = n => (n / 1048576).toFixed(1) + ' MB';
 console.log('部署精简包已生成');
+console.log('  前端版本  ' + build);
 console.log('  输入  ' + inDir + '  ' + files.length + ' 个文件, ' + mb(bytesIn));
 console.log('  输出  ' + outDir + '  ' + kept.length + ' 个文件, ' + mb(bytesOut));
 console.log('  保留主题  ' + [...keepThemes].join(', ') + '    保留语言  ' + [...keepLangs].join(', ') + '    检查过的库  ' + [...libs].join(', '));

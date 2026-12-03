@@ -3,6 +3,7 @@
 <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <meta name="lingxi-build" content="dev">
         <title>灵犀 LingXI</title>
         <link rel="icon" type="image/svg+xml" href="images/lingxi-favicon.svg">
 
@@ -27,6 +28,8 @@
                 (function () {
                         var cfg = window.ZAI_CONFIG || {};
                         var sSrc = cfg.ui5Src || "https://sdk.openui5.org/1.130.0/resources/sap-ui-core.js";
+                        // SAPUI5 仓库的处理器提供缓存索引，并识别资源 URL 的版本路径。
+                        var bSapRepository = /^\/sap\/bc\/ui5_ui5\//i.test(window.location.pathname);
                         document.write('<script id="sap-ui-bootstrap" src="' + sSrc + '"'
                                 + ' data-sap-ui-theme="' + (cfg.ui5Theme || "sap_horizon") + '"'
                                 + ' data-sap-ui-libs="sap.m, sap.ui.layout"'
@@ -34,6 +37,7 @@
                                 + ' data-sap-ui-async="true"'
                                 + ' data-sap-ui-oninit="module:sap/ui/core/ComponentSupport"'
                                 + ' data-sap-ui-resourceroots=\'{"zai.chat": "./"}\''
+                                + (bSapRepository ? ' data-sap-ui-appCacheBuster="./" data-sap-ui-xx-appCacheBusterMode="async"' : '')
                                 + '><\/script>');
                 })();
         </script>
