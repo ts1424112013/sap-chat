@@ -1274,6 +1274,13 @@ console.log('\n[21] 报表接力：REPORT_RELAY V1.0 / ROUTER V1.0.9 / REGISTRY 
 
   const agRaw2 = read('ZCL_AI_AGENT_SERVICE.abap'), ag2 = codeOnly(agRaw2);
   const bs = methodOf(ag2, 'browser_start'), bm = methodOf(ag2, 'browser_model'), bt = methodOf(ag2, 'browser_tool'), bf = methodOf(ag2, 'browser_finish');
+  check('消息序号：按消息表字段类型比较和读取，按时间顺序输出整数序号',
+    /lv_chat_after TYPE zai_chat_msg-msg_seq/.test(bs) && /msg_seq > @lv_chat_after/.test(bs) &&
+    /INTO TABLE @DATA\(lt_chat_rows\)[\s\S]*SORT lt_chat_rows BY seq\.[\s\S]*<ls_context_msg>-seq = CONV i\( <ls_chat_row>-seq \)/.test(bs) &&
+    /lv_chat_boundary TYPE zai_chat_msg-msg_seq[\s\S]*msg_seq = @lv_chat_boundary/.test(bf));
+  check('保存对话：直接使用 SAVE_CHAT 的输出类型；报表授权直接传入字符串编号',
+    /IMPORTING ev_msg_seq\s*= DATA\(lv_seq\)/.test(methodOf(ag2, 'browser_chat_save')) &&
+    /iv_report_id\s*= ls_def-report_id \) = abap_false/.test(methodOf(ag2, 'build_report_intro')));
   check('AGENT_SERVICE V15.18：四个入口都在，analyze_agent 里没有 browser / zai_brun',
     /^\* V15\.18 20261107/m.test(agRaw2) && bs && bm && bt && bf && !/zai_brun|browser_/.test(methodOf(ag2, 'analyze_agent')));
   check('browser_start：开通 + BROWSER_AGENT_ON + 会话归属 + scene_ok + 技能 + 模型白名单（read_agent_model）+ 拒绝 Ollama',

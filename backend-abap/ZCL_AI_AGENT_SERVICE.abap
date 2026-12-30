@@ -3867,7 +3867,7 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
 
     " V15.11: 报表授权(RPT_ACL_ENABLED 开时, 普通用户只能用分配给自己的 / 公共的)
     IF zcl_ai_access=>report_ok( iv_src_type  = zcl_ai_access=>gc_src_report
-                                 iv_report_id = CONV string( ls_def-report_id ) ) = abap_false.
+                                 iv_report_id = ls_def-report_id ) = abap_false.
       ev_answer = zcl_ai_access=>report_deny_text( |{ ls_def-report_name }({ ls_def-tcode })| ).
       RETURN.
     ENDIF.
@@ -4828,14 +4828,21 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
       SELECT SINGLE msg_seq, text FROM zai_bstep
         WHERE session_id = @iv_session_id AND userid = @sy-uname AND kind = 'CONTEXT'
         INTO ( @ls_chat_context-through, @ls_chat_context-summary ).
+      " 消息表用 NUMC，摘要和前端用整数。查询按表字段类型接收，输出时再转换。
+      DATA lv_chat_after TYPE zai_chat_msg-msg_seq.
+      lv_chat_after = ls_chat_context-through.
       SELECT msg_seq AS seq, role, content FROM zai_chat_msg
         WHERE session_id = @iv_session_id AND created_by = @sy-uname
-          AND msg_seq > @ls_chat_context-through AND role IN ( 'user', 'assistant' )
+          AND msg_seq > @lv_chat_after AND role IN ( 'user', 'assistant' )
         ORDER BY msg_seq DESCENDING
-        INTO TABLE @ls_chat_context-messages
+        INTO TABLE @DATA(lt_chat_rows)
         UP TO 200 ROWS.
-      SORT ls_chat_context-messages BY seq.
-      LOOP AT ls_chat_context-messages ASSIGNING FIELD-SYMBOL(<ls_context_msg>).
+      SORT lt_chat_rows BY seq.
+      LOOP AT lt_chat_rows ASSIGNING FIELD-SYMBOL(<ls_chat_row>).
+        APPEND INITIAL LINE TO ls_chat_context-messages ASSIGNING FIELD-SYMBOL(<ls_context_msg>).
+        <ls_context_msg>-seq = CONV i( <ls_chat_row>-seq ).
+        <ls_context_msg>-role = <ls_chat_row>-role.
+        <ls_context_msg>-content = <ls_chat_row>-content.
         IF strlen( <ls_context_msg>-content ) > 4000.
           <ls_context_msg>-content = substring( val = <ls_context_msg>-content len = 4000 ).
         ENDIF.
@@ -5713,9 +5720,11 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
         WHERE session_id = @ls_run-session_id AND userid = @sy-uname AND kind = 'CONTEXT'
         INTO @DATA(lv_context_seq).
       IF iv_context_seq > lv_context_seq.
+        DATA lv_chat_boundary TYPE zai_chat_msg-msg_seq.
+        lv_chat_boundary = iv_context_seq.
         SELECT SINGLE msg_seq FROM zai_chat_msg
           WHERE session_id = @ls_run-session_id AND created_by = @sy-uname
-            AND msg_seq = @iv_context_seq AND role = 'assistant'
+            AND msg_seq = @lv_chat_boundary AND role = 'assistant'
           INTO @DATA(lv_context_boundary).
         IF sy-subrc = 0.
           DELETE FROM zai_bstep
@@ -6514,14 +6523,13 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
                  changed_at   = |{ sy-datum }{ sy-uzeit }| ) ).
     ENDIF.
 
-    DATA lv_seq TYPE zai_chat_msg-msg_seq.
     save_chat( EXPORTING iv_session_id = iv_session_id
                          iv_question   = iv_question
                          iv_answer     = iv_answer
                          iv_model_id   = iv_model_id
                          iv_status     = 'OK'
                          iv_ms         = iv_ms
-               IMPORTING ev_msg_seq    = lv_seq ).
+               IMPORTING ev_msg_seq    = DATA(lv_seq) ).
     IF lv_seq IS INITIAL.
       ev_http  = 500.
       ev_error = '对话消息写入失败'.
