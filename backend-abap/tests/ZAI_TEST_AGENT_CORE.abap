@@ -99,6 +99,29 @@ START-OF-SELECTION.
   lcl_t=>check( iv_name = `\n 还原为换行` iv_ok = xsdbool( lv_err IS INITIAL AND zcl_ai_agent_guard=>kv_get( it_kv = lt_kv iv_name = `sql` ) = lv_sub ) iv_info = lv_err ).
   lcl_t=>check( iv_name = `\" 不截断并还原为引号` iv_ok = xsdbool( zcl_ai_agent_guard=>kv_get( it_kv = lt_kv iv_name = `note` ) = `say "hi"` ) ).
 
+  " 浏览器 /tools/exec 传入完整对象，包含外层花括号
+  lv_obj = zcl_ai_agent_guard=>extract_args_object( `{"tool":"resolve_material","args":{"material_hint":"1ADZF5-1ZA11","plant":"ABZ1"}}` ).
+  zcl_ai_agent_guard=>parse_flat_json( EXPORTING iv_json = lv_obj IMPORTING et_kv = lt_kv ev_error = lv_err ).
+  lcl_t=>check( iv_name = `浏览器物料定位：保留料号与工厂` iv_info = lv_err
+                iv_ok = xsdbool( lv_err IS INITIAL AND lines( lt_kv ) = 2 AND
+                  zcl_ai_agent_guard=>kv_get( it_kv = lt_kv iv_name = `material_hint` ) = `1ADZF5-1ZA11` AND
+                  zcl_ai_agent_guard=>kv_get( it_kv = lt_kv iv_name = `plant` ) = `ABZ1` ) ).
+  lv_obj = `{"material":"1ADZF5-1ZA11","plant":"ABZ1","lgort":"S33F"}`.
+  zcl_ai_agent_guard=>parse_flat_json( EXPORTING iv_json = lv_obj IMPORTING et_kv = lt_kv ev_error = lv_err ).
+  lcl_t=>check( iv_name = `库存工具保留库位` iv_info = lv_err
+                iv_ok = xsdbool( lv_err IS INITIAL AND lines( lt_kv ) = 3 AND
+                  zcl_ai_agent_guard=>kv_get( it_kv = lt_kv iv_name = `lgort` ) = `S33F` ) ).
+  zcl_ai_agent_guard=>parse_flat_json( EXPORTING iv_json = `{"keyword":"a[b]{c}","start_line":42}` IMPORTING et_kv = lt_kv ev_error = lv_err ).
+  lcl_t=>check( iv_name = `括号文本和数字` iv_info = lv_err
+                iv_ok = xsdbool( lv_err IS INITIAL AND zcl_ai_agent_guard=>kv_get( it_kv = lt_kv iv_name = `keyword` ) = `a[b]{c}` AND
+                  zcl_ai_agent_guard=>kv_get( it_kv = lt_kv iv_name = `start_line` ) = `42` ) ).
+  zcl_ai_agent_guard=>parse_flat_json( EXPORTING iv_json = `{}` IMPORTING et_kv = lt_kv ev_error = lv_err ).
+  lcl_t=>check( iv_name = `空对象` iv_ok = xsdbool( lv_err IS INITIAL AND lt_kv IS INITIAL ) ).
+  zcl_ai_agent_guard=>parse_flat_json( EXPORTING iv_json = `{"plant":"ABZ1","extra":{"lgort":"S33F"}}` IMPORTING et_kv = lt_kv ev_error = lv_err ).
+  lcl_t=>check( iv_name = `拒绝嵌套对象，不返回部分参数` iv_ok = xsdbool( lv_err IS NOT INITIAL AND lt_kv IS INITIAL ) ).
+  zcl_ai_agent_guard=>parse_flat_json( EXPORTING iv_json = `{"plant":["ABZ1"]}` IMPORTING et_kv = lt_kv ev_error = lv_err ).
+  lcl_t=>check( iv_name = `拒绝数组` iv_ok = xsdbool( lv_err IS NOT INITIAL AND lt_kv IS INITIAL ) ).
+
   "======================== REPORT_SERVICE.parse_flat_kv(BE-11) ========================
   WRITE: / '━━ REPORT_SERVICE.parse_flat_kv'.
   lt_rkv = zcl_ai_report_service=>parse_flat_kv( `{"P_WERKS":"1000","S_MODEL":"A\"B","N":5}` ).

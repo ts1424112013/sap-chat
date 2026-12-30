@@ -369,6 +369,12 @@ check('前端发的 FI 名 / 参数名 = DPC 读的（AgentProgress / ClientRequ
 console.log('\n[9] 10.28 #01：协议失败兜底 + 读源码关键词定位（GUARD V1.1.5 / LLM_CLIENT V1.4 / AGENT_SERVICE V15.7 / REGISTRY / DOMAIN_CARDS V1.3）');
 const lcRaw = read('ZCL_AI_LLM_CLIENT.abap'), lc = codeOnly(lcRaw);
 const gdRaw = read('ZCL_AI_AGENT_GUARD.abap'), gd = codeOnly(gdRaw);
+const flatArgs = methodOf(gdRaw, 'parse_flat_json');
+check('工具参数：完整对象先去掉外层，不能把浏览器发来的首个花括号当成嵌套',
+  !/IF lv_inner CA/.test(flatArgs) && /lv_inner = substring\( val = lv_inner off = 1 len = lv_last - 1 \)[\s\S]*FIND ALL OCCURRENCES/.test(flatArgs));
+check('工具参数：只检查键值外的括号和分隔符，拒绝嵌套或残缺参数后才可返回键值',
+  /IF lv_gap CA '\{\}\[\]'[\s\S]*IF lv_gap <> lv_sep[\s\S]*APPEND VALUE/.test(flatArgs) &&
+  /extract_args_object\( lv_raw \)/.test(methodOf(gd, 'parse_model_json')));
 const trRaw = read('ZCL_AI_TOOL_REGISTRY.abap'), tr = codeOnly(trRaw);
 const dcRaw = read('ZCL_AI_DOMAIN_CARDS.abap');
 check('LLM_CLIENT V1.4：chat 多一个出参 ev_finish（OpenAI finish_reason / Ollama done_reason，转小写）', /^\* V1\.4 20261028/m.test(lcRaw) &&

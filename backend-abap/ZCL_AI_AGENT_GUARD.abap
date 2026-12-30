@@ -239,10 +239,10 @@ CLASS zcl_ai_agent_guard IMPLEMENTATION.
         ev_error = 'action=tool 但缺少 tool'.
         RETURN.
       ENDIF.
-      FIND REGEX '"args"\s*:\s*\{([^}]*)\}'
-        IN lv_raw SUBMATCHES DATA(lv_args).
-      IF sy-subrc = 0.
-        es_out-args = lv_args.
+      " 旧引擎保留内层键值，不能在字符串里的右花括号处截断。
+      DATA(lv_args) = extract_args_object( lv_raw ).
+      IF strlen( lv_args ) >= 2.
+        es_out-args = substring( val = lv_args off = 1 len = strlen( lv_args ) - 2 ).
       ENDIF.
       RETURN.
     ENDIF.
@@ -256,15 +256,16 @@ CLASS zcl_ai_agent_guard IMPLEMENTATION.
     CLEAR: et_kv, ev_error.
 
     DATA(lv_inner) = iv_json.
-    IF lv_inner CA '{['.
-      ev_error = 'args 含嵌套对象/数组, 协议不允许'.
-      RETURN.
-    ENDIF.
-
-    IF strlen( lv_inner ) >= 2 AND lv_inner(1) = '{'.
-      DATA(lv_len)  = strlen( lv_inner ).
-      DATA(lv_body) = lv_len - 2.  " 偏移长度不能用表达式, 先落变量
-      lv_inner = lv_inner+1(lv_body).
+    " 浏览器传完整对象，旧引擎传内层键值。只剥掉一对外层花括号。
+    REPLACE FIRST OCCURRENCE OF REGEX '^\s+' IN lv_inner WITH ''.
+    REPLACE FIRST OCCURRENCE OF REGEX '\s+$' IN lv_inner WITH ''.
+    IF lv_inner IS NOT INITIAL AND lv_inner(1) = '{'.
+      DATA(lv_last) = strlen( lv_inner ) - 1.
+      IF lv_last < 1 OR lv_inner+lv_last(1) <> '}'.
+        ev_error = 'args 外层对象不完整'.
+        RETURN.
+      ENDIF.
+      lv_inner = substring( val = lv_inner off = 1 len = lv_last - 1 ).
     ENDIF.
 
     " V1.1.3: 字符串值按 JSON 转义成对匹配(\" 不再截断), 取出后反转义;
@@ -273,22 +274,43 @@ CLASS zcl_ai_agent_guard IMPLEMENTATION.
           lv_raw  TYPE string.
     TRY.
         FIND ALL OCCURRENCES OF REGEX
-          '"([A-Za-z0-9_]+)"[ ]*:[ ]*("((?:[^"\\]|\\.)*)"|([0-9]+|[a-z]+))'
+          '"([A-Za-z0-9_]+)"\s*:\s*("(([^"\\]|\\.)*)"|([0-9]+|true|false|null))'
           IN lv_inner RESULTS lt_m.
       CATCH cx_root.
         ev_error = 'args 无法解析(值过长或格式异常)'.
         RETURN.
     ENDTRY.
 
-    IF lines( lt_m ) = 0 AND strlen( condense( val = lv_inner ) ) > 0.
-      ev_error = 'args 不是合法的键值对'.
-      RETURN.
-    ENDIF.
+    " 键值对之间只允许逗号和空白。先核完整份参数，再返回任何键值。
+    " 字符串里的括号是普通文本，真正的嵌套结构会落在未匹配的片段中。
+    DATA lv_pos TYPE i.
+    DATA lv_sep TYPE string.
+    DATA(lv_gaps) = lines( lt_m ) + 1.
+    DO lv_gaps TIMES.
+      READ TABLE lt_m INDEX sy-index INTO DATA(ls_pair).
+      DATA(lv_tail) = xsdbool( sy-subrc <> 0 ).
+      DATA(lv_end) = COND i( WHEN lv_tail = abap_true THEN strlen( lv_inner ) ELSE ls_pair-offset ).
+      DATA(lv_gap) = substring( val = lv_inner off = lv_pos len = lv_end - lv_pos ).
+      lv_gap = condense( val = lv_gap del = | \t\r\n| ).
+      IF lv_gap CA '{}[]'.
+        ev_error = 'args 含嵌套对象/数组, 协议不允许'.
+        RETURN.
+      ENDIF.
+      IF lv_tail = abap_true.
+        CLEAR lv_sep.
+      ENDIF.
+      IF lv_gap <> lv_sep.
+        ev_error = 'args 不是合法的键值对'.
+        RETURN.
+      ENDIF.
+      lv_sep = ','.
+      lv_pos = ls_pair-offset + ls_pair-length.
+    ENDDO.
 
     LOOP AT lt_m INTO DATA(ls_m).
       DATA(lv_s1) = ls_m-submatches[ 1 ].
       DATA(lv_s3) = ls_m-submatches[ 3 ].
-      DATA(lv_s4) = ls_m-submatches[ 4 ].
+      DATA(lv_scalar) = ls_m-submatches[ 5 ].
       DATA(lv_key) = to_lower( substring( val = lv_inner
                                            off = lv_s1-offset
                                            len = lv_s1-length ) ).
@@ -296,8 +318,8 @@ CLASS zcl_ai_agent_guard IMPLEMENTATION.
       IF lv_s3-length > 0.
         lv_raw = substring( val = lv_inner off = lv_s3-offset len = lv_s3-length ).
         lv_val = json_unescape( lv_raw ).
-      ELSEIF lv_s4-length > 0.
-        lv_val = substring( val = lv_inner off = lv_s4-offset len = lv_s4-length ).
+      ELSEIF lv_scalar-length > 0.
+        lv_val = substring( val = lv_inner off = lv_scalar-offset len = lv_scalar-length ).
       ENDIF.
       APPEND VALUE #( name = lv_key value = lv_val ) TO et_kv.
     ENDLOOP.
