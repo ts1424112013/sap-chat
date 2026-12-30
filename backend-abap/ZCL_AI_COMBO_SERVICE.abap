@@ -347,7 +347,7 @@ CLASS zcl_ai_combo_service DEFINITION
     CLASS-METHODS ensure_agent_session
       IMPORTING iv_session_id TYPE string
                 iv_title      TYPE string
-                iv_now        TYPE string.
+                iv_now        TYPE zai_combo_run-created_at.
     CLASS-METHODS mark_fiori_consented
       IMPORTING it_src TYPE tt_src.
     CLASS-METHODS verify_sources
@@ -2811,7 +2811,7 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
     COMMIT WORK.
 
     DATA(lv_art) = zcl_ai_task_service=>register_artifact(
-                     iv_task_id      = CONV string( ls_pick-task_id )
+                     iv_task_id      = ls_pick-task_id
                      iv_session_id   = iv_session_id
                      iv_type         = gc_art_type
                      iv_source_type  = zcl_ai_task_service=>gc_src_snapshot

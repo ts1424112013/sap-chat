@@ -553,6 +553,10 @@ check('DPC：SpecJson 支持长文本通道（resolve_text）；COMBORESULT 读 
 
 // V3.0 极简多报表三层按需取数架构检查
 const rqRaw12 = read('ZCL_AI_RESULT_QUERY.abap'), rq12 = codeOnly(rqRaw12);
+check('COMBO CREATE：会话时间参数沿用组合表字段类型，字符串任务号直接传入',
+  /CLASS-METHODS ensure_agent_session\b[^.]*iv_now\s+TYPE zai_combo_run-created_at\./i.test(cb) &&
+  /iv_now\s*=\s*ls_run-created_at\s*\)/i.test(methodOf(cb, 'create')) &&
+  /register_artifact\(\s*iv_task_id\s*=\s*ls_pick-task_id\b/i.test(methodOf(cb, 'create')));
 const comboPublic = (cb.match(/PUBLIC SECTION\.([\s\S]*?)(?:PRIVATE|PROTECTED) SECTION\./i) || [])[1] || '';
 check('ANALYZE_AGENT 所需组合方法必须公开，ANALYSIS_CONTEXT 必须导出 EV_ALL',
   /CLASS-METHODS analysis_context\b[^.]*EXPORTING[^.]*\bev_all\s+TYPE abap_bool/i.test(comboPublic) &&
