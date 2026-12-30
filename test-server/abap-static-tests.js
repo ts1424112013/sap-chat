@@ -553,6 +553,11 @@ check('DPC：SpecJson 支持长文本通道（resolve_text）；COMBORESULT 读 
 
 // V3.0 极简多报表三层按需取数架构检查
 const rqRaw12 = read('ZCL_AI_RESULT_QUERY.abap'), rq12 = codeOnly(rqRaw12);
+const comboPublic = (cb.match(/PUBLIC SECTION\.([\s\S]*?)(?:PRIVATE|PROTECTED) SECTION\./i) || [])[1] || '';
+check('ANALYZE_AGENT 所需组合方法必须公开，ANALYSIS_CONTEXT 必须导出 EV_ALL',
+  /CLASS-METHODS analysis_context\b[^.]*EXPORTING[^.]*\bev_all\s+TYPE abap_bool/i.test(comboPublic) &&
+  ['is_bundle', 'bundle_source_ok', 'bundle_sources'].every(name =>
+    new RegExp('CLASS-METHODS\\s+' + name + '\\b', 'i').test(comboPublic) && methodOf(cb, name)));
 check('COMBO V3.0：轻名片包（SIDE 写 0 行 ZAI_COMBO_DATA，perSource 概况）、跨会话白名单（bundle_source_ok）、双边汇总（agg_both）与非可加列标记（nonAdditive）',
   /CLASS-METHODS is_bundle/.test(cb) && /CLASS-METHODS bundle_sources/.test(cb) &&
   /CLASS-METHODS bundle_source_ok/.test(cb) && /CLASS-METHODS load_combo_dataset/.test(cb) &&
@@ -1669,6 +1674,9 @@ console.log('\n[21] 报表接力：REPORT_RELAY V1.0 / ROUTER V1.0.9 / REGISTRY 
   const chatAnalyze = methodOf(chatSrc, 'analyze');
   const chatPrompt = methodOf(chatSrc, 'build_system_prompt');
   const policy = (ag.match(/CONSTANTS gc_scope_policy TYPE string VALUE([\s\S]*?)\.\s+TYPES:/) || [])[1] || '';
+  const policyText = (policy.match(/\x60[^\x60]*\x60/g) || []).map(part => part.slice(1, -1)).join('');
+  check('GC_SCOPE_POLICY 拼接后不超过 SAP 常量默认值的 132 字符上限',
+    policyText.length > 0 && policyText.length <= 132, String(policyText.length));
   check('对话、原 Agent、浏览器 Agent 的正式系统提示引用同一 SAP 范围',
     /gc_scope_policy/.test(browserStart) && /gc_scope_policy/.test(protocol) &&
     /zcl_ai_agent_service=>gc_scope_policy/.test(chatPrompt) &&
