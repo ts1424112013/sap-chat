@@ -124,7 +124,7 @@
                                                                         <Button id="agentInfoBtn" icon="sap-icon://information" type="Transparent"
                                                                                 tooltip="{i18n>agentInfoBtn}" press=".onAgentTaskInfo"
                                                                                 visible="{chat>/agentInfoVisible}" class="topBtn"/>
-                                                                        <!-- 20261031：右侧组合分析面板开关（数字 = 组合里几份结果） -->
+                                                                        <!-- V3.0：多报表一起分析 Popover 开关（数字 = 已选几份报表） -->
                                                                         <Button id="comboToggle" icon="sap-icon://combine" type="Transparent" press=".onToggleCombo" tooltip="{i18n>comboToggle}" class="topBtn comboToggle"/>
                                                                         <!-- V6.0：明暗主题切换（持久化见 App.controller onToggleTheme） -->
                                                                         <Button id="themeToggle" icon="sap-icon://night-mode" type="Transparent" press=".onToggleTheme" tooltip="{i18n>themeToggle}" class="topBtn themeToggle"/>
@@ -150,8 +150,10 @@
                                                                 <!-- 20261011：Agent 场景选择（新会话首条消息前可选，之后固定；控制器 _renderScenePicker 渲染） -->
                                                                 <HBox id="scenePicker" class="scenePicker" wrap="Wrap" justifyContent="Center" visible="false"/>
 
-                                                                <!-- V4.3：输入卡（含内部右下角发送键）保持原结构，仅位于胶囊下方 -->
+                                                                <!-- V4.3：输入卡（含内部右下角发送键）保持原结构，顶部内置多报表附件条与图片预览条 -->
                                                                 <VBox class="inputCard heroCard" width="100%">
+                                                                        <core:HTML id="comboAttachHero" content="&lt;div class=&quot;cbxStrip cbxStripHidden&quot;&gt;&lt;/div&gt;" preferDOM="true" sanitizeContent="false"/>
+                                                                        <core:HTML id="imgAttachHero" content="&lt;div class=&quot;imgStrip imgStripHidden&quot;&gt;&lt;/div&gt;" preferDOM="true" sanitizeContent="false"/>
                                                                         <TextArea id="heroInput"
                                                                                 growing="true"
                                                                                 growingMaxLines="7"
@@ -197,6 +199,14 @@
                                                                                         pressed="{chat>/ba/on}"
                                                                                         tooltip="在浏览器里运行任务（会列计划、能派子任务、能读写你选的文件夹）。关掉就回到原引擎"
                                                                                         enabled="{= !${chat>/busy} }" press=".onToggleBrowserAgent" class="thinkPill baPill"/>
+                                                                                <!-- 20261229：图片上传（支持直接 Ctrl+V 粘贴截图）与前端直连流式切换 -->
+                                                                                <Button id="imgBtnHero" icon="sap-icon://add-photo" type="Transparent"
+                                                                                        tooltip="粘贴或选择图片（支持 Ctrl+V 直接粘贴截图，最多 4 张）"
+                                                                                        enabled="{= !${chat>/busy} }" press=".onPickImages" class="thinkPill imgPickBtn"/>
+                                                                                <ToggleButton id="directBtnHero" icon="sap-icon://accelerated" text="直连流式" type="Transparent"
+                                                                                        pressed="{chat>/direct/on}"
+                                                                                        tooltip="前端直接请求模型并走 SSE 流式输出（关闭则走 SAP 后端转发）；可在「设置 → 连接」配置地址与密钥"
+                                                                                        enabled="{= !${chat>/busy} }" press=".onToggleDirectLlm" class="thinkPill directPill"/>
                                                                                 <!-- 20261012：inputActions 恒靠右 -->
                                                                                 <HBox alignItems="Center" class="inputActions">
                                                                                         <Button id="sendBtnHero" icon="sap-icon://paper-plane" press=".onSend" type="Emphasized" tooltip="{i18n>send}" class="sendBtn"/>
@@ -248,6 +258,8 @@
                                                                         tooltip="{i18n>jumpBottom}" press=".onJumpBottom"
                                                                         visible="{chat>/jumpVisible}" class="jumpBtn"/>
                                                                 <VBox class="inputCard" width="100%">
+                                                                        <core:HTML id="comboAttachDock" content="&lt;div class=&quot;cbxStrip cbxStripHidden&quot;&gt;&lt;/div&gt;" preferDOM="true" sanitizeContent="false"/>
+                                                                        <core:HTML id="imgAttachDock" content="&lt;div class=&quot;imgStrip imgStripHidden&quot;&gt;&lt;/div&gt;" preferDOM="true" sanitizeContent="false"/>
                                                                         <!-- V5.4：对话态不再显示快捷指令行（仅首页泡泡形式保留）
                                                                              V12：占位文案随模式（Agent = 任务输入）；角色/附件仅对话模式可用 -->
                                                                         <TextArea id="msgInput"
@@ -296,6 +308,14 @@
                                                                                         pressed="{chat>/ba/on}"
                                                                                         tooltip="在浏览器里运行任务（会列计划、能派子任务、能读写你选的文件夹）。关掉就回到原引擎"
                                                                                         enabled="{= !${chat>/busy} }" press=".onToggleBrowserAgent" class="thinkPill baPill"/>
+                                                                                <!-- 20261229：图片上传（支持直接 Ctrl+V 粘贴截图）与前端直连流式切换 -->
+                                                                                <Button id="imgBtnDock" icon="sap-icon://add-photo" type="Transparent"
+                                                                                        tooltip="粘贴或选择图片（支持 Ctrl+V 直接粘贴截图，最多 4 张）"
+                                                                                        enabled="{= !${chat>/busy} }" press=".onPickImages" class="thinkPill imgPickBtn"/>
+                                                                                <ToggleButton id="directBtnDock" icon="sap-icon://accelerated" text="直连流式" type="Transparent"
+                                                                                        pressed="{chat>/direct/on}"
+                                                                                        tooltip="前端直接请求模型并走 SSE 流式输出（关闭则走 SAP 后端转发）；可在「设置 → 连接」配置地址与密钥"
+                                                                                        enabled="{= !${chat>/busy} }" press=".onToggleDirectLlm" class="thinkPill directPill"/>
                                                                                 <!-- 20261012：inputActions 恒靠右 -->
                                                                                 <HBox alignItems="Center" class="inputActions">
                                                                                         <Button id="sendBtn" icon="sap-icon://paper-plane" press=".onSend" type="Emphasized" tooltip="{i18n>send}" class="sendBtn"/>
@@ -306,9 +326,6 @@
                                                                 </VBox>
                                                         </HBox>
                                                 </VBox>
-
-                                                <!-- ==================== 右侧：组合分析（20261031，ComboPanel 自绘） ==================== -->
-                                                <core:HTML id="comboHost" content="&lt;div class=&quot;cbx cbxHidden&quot;&gt;&lt;/div&gt;" preferDOM="true" sanitizeContent="false"/>
                                         </HBox>
                                 </content>
                         </Page>

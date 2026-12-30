@@ -129,15 +129,84 @@ sap.ui.define(["zai/chat/utils/ComboData"], function (ComboData) {
                                 throw new Error("至少要两份结果才能组合");
                         }
                         var aRead = aSrc.map(function (s, k) { return Service._mockComboSource(s, k); });
+                        // V3.0: 用户在前端勾选来源提交时同步给 Fiori 来源盖章已同意分析
+                        aSrc.forEach(function (s) {
+                                var oRun = Service._mockFioriState && Service._mockFioriState().runs[s.artifactId];
+                                if (oRun) { oRun.analyzed = "X"; }
+                        });
                         var aDs = aRead.map(function (x) { return x.ds; });
                         var aNames = aRead.map(function (x) { return x.info.name; });
+                        var sNow = Service._mockTime ? Service._mockTime() : "";
+                        st.seq++;
+                        var sArt = "CART" + ("0000" + st.seq).slice(-4) + "000000000000000000000000";
+
+                        // V3.0: SIDE 为多报表轻名片包（不拼大表，各表独立列定义 / 统计 / 少量样例）
+                        if (sMode === "SIDE") {
+                                var iSumAll = aDs.reduce(function (acc, d) { return acc + (d.rows || []).length; }, 0);
+                                var bAllSmall = iSumAll <= 80;
+                                var aPerSource = aRead.map(function (x, k) {
+                                        var d = x.ds;
+                                        var aAuto = ComboData.autoGroup(d, []);
+                                        var iTake = bAllSmall ? d.rows.length : Math.min(5, d.rows.length);
+                                        return {
+                                                index: k + 1,
+                                                artifactId: x.info.artifactId,
+                                                type: x.info.type,
+                                                name: x.info.name,
+                                                reportId: x.info.reportId,
+                                                sessionId: x.info.sessionId,
+                                                stored: x.info.stored,
+                                                total: x.info.total,
+                                                truncated: !!x.info.truncated,
+                                                sampleAll: bAllSmall && !x.info.truncated,
+                                                sampleRows: toObjRows({ columns: d.columns, rows: d.rows.slice(0, iTake) }),
+                                                schema: { columns: d.columns.map(function (c) { return { name: c.name, label: c.label, numeric: !!c.numeric }; }) },
+                                                stats: Service._fioriStats ? Service._fioriStats({ columns: d.columns, rows: toObjRows(d) }) : null,
+                                                group: aAuto.length ? ComboData.groupSummary(d, aAuto, 20, []) : null
+                                        };
+                                });
+                                var oSideSum = {
+                                        stats: null, group: null, edge: null, matched: 0, rowsAll: iSumAll,
+                                        note: "已整理 " + aDs.length + " 份报表轻名片（不拼大表，支持按需全量查询与自动对账），合计 " + iSumAll + " 行",
+                                        perSource: aPerSource
+                                };
+                                var sSideTitle = oSpec.title || ("多报表分析：" + aNames.join(" + "));
+                                var oSideRes = {
+                                        artifactId: sArt, comboId: "COMBO" + st.seq, sessionId: o.SessionId,
+                                        label: sSideTitle, mode: "SIDE",
+                                        schemaJson: JSON.stringify({ columns: [] }),
+                                        rowsJson: "[]",
+                                        rowCount: iSumAll,
+                                        truncated: aRead.some(function (x) { return x.info.truncated; }) ? "X" : "",
+                                        summaryJson: JSON.stringify(oSideSum),
+                                        sourcesJson: JSON.stringify(aRead.map(function (x) { return x.info; })),
+                                        specJson: o.SpecJson, elapsedMs: 60 + aDs.length * 15, createdAt: sNow,
+                                        message: ""
+                                };
+                                st.runs[sArt] = { result: oSideRes, sessionId: o.SessionId, createdAt: sNow };
+                                if (o.ClientRequestId) { st.byRequest[o.ClientRequestId] = sArt; }
+                                this._mockComboSave();
+                                if (Service._mockStore && o.SessionId) {
+                                        var oSt0 = Service._mockStore();
+                                        if (!oSt0.sessions.some(function (x) { return x.SessionId === o.SessionId; })) {
+                                                oSt0.sessions.unshift({
+                                                        SessionId: o.SessionId, Title: sSideTitle, ModelId: "",
+                                                        MsgCount: "0", CreatedAt: sNow, ChangedAt: sNow, Mode: "AGENT", AgentType: "AUTO", Status: "IDLE"
+                                                });
+                                                if (Service._mockSave) { Service._mockSave(oSt0); }
+                                        }
+                                }
+                                return oSideRes;
+                        }
+
                         var oComb = ComboData.combineBySpec(aDs, aNames, { mode: sMode === "JOIN" ? "join" : "append", inner: !!oSpec.inner, keys: oSpec.keys || [] });
+                        if (oComb.error) { throw new Error(oComb.error); }
                         if (sMode === "JOIN" && /已先汇总/.test(oComb.note || "")) {
                                 aRead.slice(1).forEach(function (x) {
                                         if (oComb.note.indexOf(x.info.name) >= 0) { x.info.aggregated = true; }
                                 });
                         }
-                        // 汇总列：指定的列名 → 下标；没有就自动；并排时「来源」放第一个
+                        // 汇总列：指定的列名 → 下标；没有就自动
                         var aBy = (oSpec.groupBy || []).map(function (n) {
                                 for (var i = 0; i < oComb.columns.length; i++) {
                                         if (String(oComb.columns[i].name).toUpperCase() === String(n).toUpperCase()) { return i; }
@@ -157,18 +226,15 @@ sap.ui.define(["zai/chat/utils/ComboData"], function (ComboData) {
                         if (!aBy.length) {
                                 aBy = ComboData.autoGroup(oComb, sMode === "JOIN" ? aKeyIdx : [0]);
                         }
-                        if (sMode === "SIDE") {
-                                aBy = [0].concat(aBy.filter(function (i) { return i !== 0; })).slice(0, 2);
-                        }
                         // 数值列：与后端 ZCL_AI_ODATA_SHAPER=>is_col_number 同口径（完整数值形态且无前导零，防单据号）
                         var fnNumLike = function (v) {
                                 var t = String(v).replace(/,/g, "").trim();
                                 return /^-?\d+(\.\d+)?$/.test(t) && !/^-?0\d/.test(t);
                         };
                         oComb.columns.forEach(function (c, ci) {
-                                if (c.numeric === true) { return; }
+                                if (typeof c.numeric === "boolean") { return; }
                                 var aVals = oComb.rows.map(function (r) { return r[ci]; }).filter(function (v) { return v !== "" && v !== null && v !== undefined; });
-                                c.numeric = aVals.length > 0 && aVals.every(fnNumLike);
+                                c.numeric = aVals.length > 0 && aVals.every(fnNumLike) && !ComboData.isNonMeasure(c);
                         });
                         var oSum = {
                                 stats: this._fioriStats ? this._fioriStats({ columns: oComb.columns, rows: toObjRows(oComb) }) : null,
@@ -176,14 +242,11 @@ sap.ui.define(["zai/chat/utils/ComboData"], function (ComboData) {
                                 edge: ComboData.edgeRows(oComb, MODEL_EDGE, MODEL_ROWS),
                                 matched: oComb.matched || 0,
                                 rowsAll: oComb.rows.length,
-                                note: (sMode === "SIDE" ? aDs.length + " 份结果并排（按追加存储，「来源」列区分）成 " + oComb.rows.length + " 行" : oComb.note) || ""
+                                note: oComb.note || ""
                         };
                         // 明细举例存成行对象（同后端 row_json）
                         var fnObj = function (aRows) { return toObjRows({ columns: oComb.columns, rows: aRows }); };
                         oSum.edge = { all: oSum.edge.all, by: oSum.edge.by, top: fnObj(oSum.edge.top), bottom: fnObj(oSum.edge.bottom) };
-                        st.seq++;
-                        var sArt = "CART" + ("0000" + st.seq).slice(-4) + "000000000000000000000000";
-                        var sNow = Service._mockTime ? Service._mockTime() : "";
                         var oRes = {
                                 artifactId: sArt, comboId: "COMBO" + st.seq, sessionId: o.SessionId,
                                 label: oSpec.title || ("组合分析：" + aNames.join(sMode === "JOIN" ? " × " : " + ")),
@@ -233,12 +296,27 @@ sap.ui.define(["zai/chat/utils/ComboData"], function (ComboData) {
                         return r && r.sessionId === oPayload.sessionId ? r : null;
                 },
 
-                /** 演示的"模型分析"：只复述后端统计与分组汇总里的数字 */
+                /** 演示的"模型分析"：只复述后端轻名片或统计汇总里的数字 */
                 _mockComboAnswer: function (oRun, sQ) {
                         var r = oRun.result;
                         var oSum = {}, aSrc = [];
                         try { oSum = JSON.parse(r.summaryJson || "{}"); } catch (e) { oSum = {}; }
                         try { aSrc = JSON.parse(r.sourcesJson || "[]"); } catch (e) { aSrc = []; }
+                        if (Array.isArray(oSum.perSource) && oSum.perSource.length) {
+                                var aLines = ["【演示模式】已读取 " + oSum.perSource.length + " 份报表的轻名片（不传全量明细，真实环境由模型按需调用 query_result / 后端汇总对账）：", ""];
+                                oSum.perSource.forEach(function (ps, idx) {
+                                        var aNums = (ps.stats && ps.stats.numeric || []).slice(0, 3).map(function (n) {
+                                                return n.label + "合计 " + n.sum + "（最大 " + n.max + "）";
+                                        });
+                                        aLines.push("◆ 来源 " + (idx + 1) + "「" + ps.name + "」：共 " + ps.stored + " 行" +
+                                                (ps.truncated ? "（后端共 " + ps.total + " 行，已截断）" : "（完整）") +
+                                                (aNums.length ? "；" + aNums.join("，") : "") + "。");
+                                });
+                                if (sQ) {
+                                        aLines.push("", "（针对你的问题「" + sQ + "」：演示模式不调用模型，仅回显各来源轻名片统计。）");
+                                }
+                                return aLines.join("\n");
+                        }
                         var a = ["【演示模式】以下解读只用了后端统计和分组汇总（真实环境由模型基于这些内容回答）：", ""];
                         a.push("◆ 「" + r.label + "」由 " + aSrc.length + " 份结果" + ({ JOIN: "关联", APPEND: "追加", SIDE: "并排" }[r.mode] || "") +
                                 "而成，共 " + r.rowCount + " 行。" + (oSum.note ? oSum.note + "。" : ""));

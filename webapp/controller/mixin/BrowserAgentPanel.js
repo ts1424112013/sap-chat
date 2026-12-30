@@ -313,8 +313,44 @@ sap.ui.define([
 			oRt.abort = oAbort;   // 20261109：停止只停当前任务这一轮（切走期间别的任务可能也在跑）
 			var aHist = this._baHistory(sUid);
 			var sTitleAtStart = String(((this._findSession && this._findSession(p.sessionId)) || {}).Title || "");
+			var oDirectLlm = this._dlActive && this._dlActive() && this._dlResolve
+				? this._dlResolve(p.modelId, p.think === "X")
+				: null;
+			var sStreamBuf = "";
+			var iStreamRaf = 0;
+			var fnFlushStream = function () {
+				iStreamRaf = 0;
+				var oHit = that._entryByUid && that._entryByUid(sUid, p.sessionId);
+				if (!oHit) { return; }
+				var sClean = sStreamBuf.replace(/\n?[ \t]*\[\[\s*(?:结果表|选项)\s*[:：][^\]\n]*\]\][ \t]*\s*$/g, "");
+				var sHtml = sClean ? Formatter.markdownToHtml(sClean) : "";
+				var oChat = that.getView().getModel("chat");
+				var bShown = that._sMessagesSession === p.sessionId && (oChat.getProperty("/messages") || [])[oHit.index] === oHit.entry;
+				oHit.entry.raw = sClean;
+				oHit.entry.html = sHtml;
+				if (bShown) {
+					var oBody = that._findMsgBodyCtrl && that._findMsgBodyCtrl(oHit.index);
+					if (oBody && oBody.getDomRef()) {
+						oBody.getDomRef().innerHTML = sHtml
+							? Formatter.sanitizeHtml(sHtml + '<span class="typeCursor"></span>')
+							: "";
+					}
+					if (that._isNearBottom && that._isNearBottom()) {
+						that._scrollToBottom(true);
+					}
+				}
+			};
+			var fnSchedStream = function () {
+				if (!iStreamRaf && typeof window !== "undefined" && window.requestAnimationFrame) {
+					iStreamRaf = window.requestAnimationFrame(fnFlushStream);
+				} else if (!iStreamRaf) {
+					fnFlushStream();
+				}
+			};
 			return BrowserAgentService.send({
 				question: p.question,
+				images: p.images || [],
+				directLlm: oDirectLlm,
 				history: aHist,
 				genTitle: !aHist.length,   // 20261108：会话第一轮 → 回答后让模型起标题
 				sessionId: p.sessionId,
@@ -340,11 +376,31 @@ sap.ui.define([
 					},
 					fioriAnalysis: ChatService._fioriMockAnalysis ? function (oRun) {
 						return ChatService._fioriMockAnalysis(oRun, p.question);
-					} : null
+					} : null,
+					// V3.0: 演示模式下新引擎聚焦多报表组合结果时同样返回组合统计解读
+					comboRun: function (sId) {
+						return ChatService._mockComboFocused ? ChatService._mockComboFocused({ sessionId: p.sessionId, focusedArtifactId: sId }) : null;
+					},
+					comboAnalysis: function (oRun, sQ) {
+						return ChatService._mockComboAnswer ? ChatService._mockComboAnswer(oRun, sQ || p.question) : "";
+					}
 				} : null,
 				onEvent: function (e) {
 					if (e.type === "recovery") {
 						oRt.recovery = { answer: e.answer };
+					} else if (e.type === "text_delta") {
+						sStreamBuf += e.text || "";
+						if (that._rtThinkEnd) { that._rtThinkEnd(sUid); }
+						fnSchedStream();
+					} else if (e.type === "stream_reset") {
+						sStreamBuf = "";
+						if (iStreamRaf && typeof window !== "undefined" && window.cancelAnimationFrame) {
+							window.cancelAnimationFrame(iStreamRaf);
+							iStreamRaf = 0;
+						}
+						fnFlushStream();
+					} else if (e.type === "think_delta") {
+						if (that._rtThinkDelta) { that._rtThinkDelta(sUid, e.text || ""); }
 					} else {
 						if (e.type === "save_failed") { oRt.saveFailed = true; }
 						that._rtEvent(sUid, e);
@@ -357,6 +413,10 @@ sap.ui.define([
 					return that._rtQuestion(sUid, req);
 				}
 			}).then(function (r) {
+				if (iStreamRaf && typeof window !== "undefined" && window.cancelAnimationFrame) {
+					window.cancelAnimationFrame(iStreamRaf);
+					iStreamRaf = 0;
+				}
 				that._baSyncFolder(BrowserAgentService.folderInfo());
 				that._rtFinish(sUid, r && r.status === "STOPPED" ? "STOPPED" : "OK");
 				// 数据集 → 和原 Agent 一样的 analysis（表格 / 图表 / 导出 / 加入组合）

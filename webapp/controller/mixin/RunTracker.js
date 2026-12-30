@@ -318,7 +318,7 @@ sap.ui.define([
                                 name: oRes.label || oRB.getText("runResultName", [String(sRunId || "").substring(0, 8)]),
                                 status: "OK", error: "", truncated: false, elapsedMs: 0,
                                 columns: aCols.map(function (c) {
-                                        return { name: c.name, label: c.label || c.name, numeric: c.numeric === true ? true : undefined };
+                                        return { name: c.name, label: c.label || c.name, numeric: typeof c.numeric === "boolean" ? c.numeric : undefined };
                                 }),
                                 rows: aRaw.slice(0, 2000).map(function (r) {
                                         return Array.isArray(r) ? r : aCols.map(function (c) {
@@ -327,7 +327,7 @@ sap.ui.define([
                                 })
                         };
                         var iTotal = parseInt(oRes.rowCount, 10) || oDs.rows.length;
-                        oDs.truncated = iTotal > oDs.rows.length;
+                        oDs.truncated = iTotal > oDs.rows.length || oRes.truncated === "X" || oRes.truncated === true;
                         oDs.total = iTotal;   // 20261024：分页查看器标明「后端共 N 行，这里是已取回的部分」
                         return oDs;
                 },
@@ -367,12 +367,12 @@ sap.ui.define([
                         if (oState.mode === "AGENT") {
                                 oEntry.sender = this._rb().getText("agentSender");
                         }
+                        if (oOpt && oOpt.decorate) {
+                                oOpt.decorate(oEntry, oDs, iTotal);
+                        }
                         if (aCols.length && oDs.rows.length) {
                                 oEntry.analysis = { summary: "", findings: [], charts: [], datasets: [oDs] };
                                 oEntry.extraHtml = this._extraHtml(oEntry);
-                        }
-                        if (oOpt && oOpt.decorate) {
-                                oOpt.decorate(oEntry, oDs, iTotal);
                         }
                         if (!(oOpt && oOpt.noAppend)) {
                                 this._appendSessionEntry(sSid, oEntry);

@@ -433,9 +433,9 @@ check('save_audit 声明 it_calls（OPTIONAL），主流程传入 lt_llm_calls',
   /it_calls\s+TYPE tt_llm_call OPTIONAL/.test(ag) && /it_trace\s+= lt_trace\s+it_calls\s+= lt_llm_calls \)/.test(ag));
 check('log_llm_call：SUMMARY 截到 200 字符；网关没返回写"未返回"',
   /IF strlen\( lv_sum \) > 200\.\s*lv_sum = lv_sum\(200\)\./.test(methodOf(ag, 'log_llm_call')) && /`未返回`/.test(methodOf(ag, 'log_llm_call')));
-// 20261107：浏览器 Agent 的 browser_tool 用同一条回填规则（run_sql + 数据分析计划 2 处），原 analyze_agent 里仍是 2 处
-check('两处数据集回填都按整行裁到 GUARD 上限以内；run_sql 回填副本不再改写 total_rows（+ browser_tool 同规则 2 处）',
-  agCnt(/iv_max_chars = zcl_ai_agent_guard=>gc_max_result_chars - 200/g) === 4 &&
+check('数据集按整行裁剪，浏览器 SQL 放宽到 24000 字符，原引擎和数据分析计划沿用 GUARD；不改写 total_rows',
+  agCnt(/iv_max_chars = zcl_ai_agent_guard=>gc_max_result_chars - 200/g) === 3 &&
+  /lv_cap = 24000\.[\s\S]*?ls_exec[\s\S]*?iv_max_chars = lv_cap - 200/.test(methodOf(ag, 'browser_tool')) &&
   (methodOf(ag, 'analyze_agent').match(/iv_max_chars = zcl_ai_agent_guard=>gc_max_result_chars - 200/g) || []).length === 2 &&
   /iv_max_chars = zcl_ai_agent_guard=>gc_max_result_chars - 200/.test(methodOf(ag, 'browser_tool')) &&
   !/ls_feed_ds-total_rows\s*=/.test(ag) && !/ls_feed_ds-error\s*=/.test(ag));
@@ -494,8 +494,10 @@ check('技能样例「生产工单进度」：工单号补零、在制口径（�
 console.log('\n[12] 组合分析二期：ZCL_AI_COMBO_SERVICE V1.0 / AGENT_SERVICE V15.10 / DPC V15.11');
 const cbRaw = read('ZCL_AI_COMBO_SERVICE.abap'), cb = codeOnly(cbRaw);
 const cbWrites = (cb.match(/\b(?:INSERT|UPDATE|MODIFY|DELETE FROM)\s+(zai_\w+)/gi) || []).map((x) => x.replace(/.*\s(zai_\w+)$/i, '$1').toLowerCase());
-check('COMBO 类只写自己的两张表（ZAI_COMBO_RUN / ZAI_COMBO_DATA），结果登记走 TASK_SERVICE',
-  cbWrites.length > 0 && cbWrites.every((t) => t === 'zai_combo_run' || t === 'zai_combo_data') &&
+check('COMBO 类只写约定表（ZAI_COMBO_RUN / ZAI_COMBO_DATA + 会话补登记 ZAI_CHAT_SESS + 用户确认 Fiori ZAI_FRPT_RUN-ANALYZED），结果登记走 TASK_SERVICE',
+  cbWrites.length > 0 && cbWrites.every((t) => ['zai_combo_run', 'zai_combo_data', 'zai_chat_sess', 'zai_frpt_run'].includes(t)) &&
+  /UPDATE zai_frpt_run SET analyzed = 'X'/.test(methodOf(cb, 'mark_fiori_consented')) &&
+  /IF iv_browser = abap_false\.\s+mark_fiori_consented\(/.test(methodOf(cb, 'create')) &&
   /zcl_ai_task_service=>register_artifact\(/.test(cb), cbWrites.join(','));
 check('来源核对：本人 + AVAILABLE + 运行 READY + 报表登记 ANALYZE_ENABLED（报表执行 / Fiori 两种都查）',
   /owner = @sy-uname/.test(methodOf(cb, 'read_source')) && /ls_art-status <> 'AVAILABLE'/.test(methodOf(cb, 'read_source')) &&
@@ -505,6 +507,31 @@ check('来源类型以后端登记为准（不信前端声明）', /cs_src-type 
 check('报表执行来源走 ad_read_result（真实 / Mock 两种适配器都能读），Fiori 读 ZAI_FRPT_DATA',
   /zcl_ai_report_service=>ad_read_result\(/.test(methodOf(cb, 'read_report_src')) && /FROM zai_frpt_data/.test(methodOf(cb, 'read_fiori_src')));
 check('分析上下文校验会话归属（session_id = 本会话）', /session_id = @lv_sess/.test(methodOf(cb, 'analysis_context')));
+const verifyCombo = methodOf(cb, 'verify_sources'), comboCtx = methodOf(cb, 'analysis_context');
+check('组合读取按服务端保存的来源会话复核，保留本人、分析许可和报表授权校验',
+  /verify_sources\( is_run = ls_run iv_browser = iv_browser \)/.test(comboCtx) &&
+  /parse\( is_run-sources_json \)/.test(verifyCombo) && /iv_name = 'sessionId'/.test(verifyCombo) &&
+  /check_browser_source\([^)]*iv_session_id = lv_origin/.test(verifyCombo) &&
+  /read_source\(/.test(verifyCombo) && /ls_check-session_id <> lv_origin/.test(verifyCombo) &&
+  /verify_sources\( ls_run \)/.test(methodOf(cb, 'get_result')));
+check('模型新建联合分析仍只允许同会话、Fiori 已确认、键唯一且来源完整',
+  /check_browser_source\([^)]*iv_session_id\s+= iv_session_id/.test(methodOf(cb, 'create')) &&
+  /lv_analyzed <> abap_true/.test(methodOf(cb, 'check_browser_source')) &&
+  /iv_browser = abap_true AND <ls_src>-truncated = abap_true/.test(methodOf(cb, 'create')) &&
+  (methodOf(cb, 'create').match(/check_join_keys\(/g) || []).length === 2);
+check('组合明细按实际组合行数分批解析；不再固定只查前两万行；不完整明细不会标作全部',
+  /WHEN iv_data_rows > 0 THEN iv_data_rows ELSE ls_run-row_count/.test(comboCtx) &&
+  /PACKAGE SIZE 500/.test(comboCtx) && /UP TO @lv_load ROWS/.test(comboCtx) &&
+  /WHEN lv_shown = ls_run-row_count AND ls_run-truncated IS INITIAL/.test(comboCtx));
+check('关联不匹配空键，组合键按长度分段；主表重复带入数值时在入库前拒绝',
+  (methodOf(cb, 'combine_join').match(/condense\( lv_v \) = ``/g) || []).length === 2 &&
+  /strlen\( lv_part \)/.test(methodOf(cb, 'join_key_part')) &&
+  /<ls_g>-counted = abap_true/.test(methodOf(cb, 'combine_join')) &&
+  /IF ls_comb-error IS NOT INITIAL\.\s+rs-error = ls_comb-error\.\s+RETURN\./.test(methodOf(cb, 'create')));
+check('组合结果的技术名唯一，追加的重复标题按原字段对齐，关联不会混加不同单位或币种',
+  /lt_repeated/.test(methodOf(cb, 'combine_append')) && /unique_name\(/.test(methodOf(cb, 'combine_append')) &&
+  /unique_name\(/.test(methodOf(cb, 'combine_join')) && /<ls_g>-mixed = abap_true/.test(methodOf(cb, 'combine_join')) &&
+  /'WAERS' OR 'MEINS'/.test(methodOf(cb, 'is_unit')));
 check('幂等：同一请求号返回已建结果', /WHERE request_id = @lv_req AND owner = @sy-uname/.test(methodOf(cb, 'create')));
 check('不用 DDIC 保留字字段 MODE / LABEL（用 CMODE / LABEL_TEXT）', !/ls_run-mode\b/.test(cb) && !/ls_run-label\b/.test(cb) && /ls_run-cmode/.test(cb));
 check('不对方法调用结果直接 LOOP AT（7.50 兼容写法：先存局部表）', !/LOOP AT \w+->\w+\(/.test(cb));
@@ -523,6 +550,25 @@ check('DPC V15.11：COMBOCREATE 读的参数 = 前端恒发的参数（SessionId
   /^\* V15\.11 20261031/m.test(dpRaw12) && cbDpParams.join(',') === cbFeParams.join(',') && cbFeParams.length === 3, cbDpParams.join(',') + ' vs ' + cbFeParams.join(','));
 check('DPC：SpecJson 支持长文本通道（resolve_text）；COMBORESULT 读 ArtifactId',
   /resolve_text\( lv_cb_spec \)/.test(cbDpBranch) && /WHEN 'COMBORESULT'\.[\s\S]*?iv_name = 'ArtifactId'/.test(dp12) && /ArtifactId: sArtifactId/.test(cbFeCombo));
+
+// V3.0 极简多报表三层按需取数架构检查
+const rqRaw12 = read('ZCL_AI_RESULT_QUERY.abap'), rq12 = codeOnly(rqRaw12);
+check('COMBO V3.0：轻名片包（SIDE 写 0 行 ZAI_COMBO_DATA，perSource 概况）、跨会话白名单（bundle_source_ok）、双边汇总（agg_both）与非可加列标记（nonAdditive）',
+  /CLASS-METHODS is_bundle/.test(cb) && /CLASS-METHODS bundle_sources/.test(cb) &&
+  /CLASS-METHODS bundle_source_ok/.test(cb) && /CLASS-METHODS load_combo_dataset/.test(cb) &&
+  /CLASS-METHODS is_non_measure/.test(cb) && /CLASS-METHODS main_measure/.test(cb) &&
+  /"perSource":\[/.test(methodOf(cb, 'side_summary_json')) &&
+  /METHOD combine_join_agg\./.test(cb) && /"nonAdditive":true/.test(methodOf(cb, 'combo_schema_json')) &&
+  /zcl_ai_combo_service=>load_combo_dataset\(/.test(methodOf(rq12, 'load')) &&
+  /不可直接做/.test(methodOf(rq12, 'parse_query')));
+check('AGENT V3.0：双引擎支持多报表轻名片包（跨会话 bundle_source_ok 放行 + 旧引擎 query_result 按 result_id 路由 + 新引擎 combine_report_results 后台对账）',
+  /zcl_ai_combo_service=>bundle_source_ok\(/.test(methodOf(ag12, 'build_artifact_ctx')) &&
+  /zcl_ai_combo_service=>bundle_source_ok\(/.test(methodOf(ag12, 'brun_art')) &&
+  /zcl_ai_combo_service=>bundle_sources\(/.test(methodOf(ag12, 'brun_results')) &&
+  /zcl_ai_combo_service=>is_bundle\( lv_art_id \)/.test(methodOf(ag12, 'analyze_agent')) &&
+  /zcl_ai_combo_service=>is_bundle\( iv_focus_artifact_id \)/.test(methodOf(ag12, 'browser_start')) &&
+  /join_policy/.test(methodOf(ag12, 'browser_start')) &&
+  /source = \|COMBO:\{ ls_joint-artifact_id \}\|/.test(methodOf(ag12, 'browser_tool')));
 
 console.log('\n[13] 按用户开放场景 + 报表授权：ZCL_AI_ACCESS V1.1 / AGENT V15.12 / DPC V15.12 / CHAT V2.6');
 const acRaw = read('ZCL_AI_ACCESS.abap'), ac = codeOnly(acRaw);
@@ -906,6 +952,14 @@ console.log('\n[18] 11.4 报表结果全量分析：RESULT_QUERY V1.0 / AGENT_SE
     return m;
   };
   const rqRaw = read('ZCL_AI_RESULT_QUERY.abap'), rq = codeOnly(rqRaw), rqM = methodsOf(rq);
+  const dataPrompt = read('ZCL_AI_DOMAIN_CARDS.abap');
+  check('数据分析提示按实际 SQL 余额安排多物料批量查询，避免固定次数和系统配置冲突',
+    dataPrompt.includes('IN 批量查询') && dataPrompt.includes('sql_remaining') &&
+    !/最多 4 条|最多执行 5 次 run_sql/.test(dataPrompt));
+  check('组合追问的分组按字段长度分隔，列与指标按个数初始化',
+    (rqM.execute || '').includes('ls_g-gkey && |{ strlen( lv_v ) }:{ lv_v }|') &&
+    /DO lines\( is_ds-columns \) TIMES\.\s*APPEND sy-index TO lt_cols\./.test(rqM.execute || '') &&
+    ((rqM.execute || '').match(/DO lines\( is_q-metrics \) TIMES\./g) || []).length === 2);
   check('RESULT_QUERY V1.0：版本头、方法齐全、源码行不超过 255', /^\* V1\.0\s+20261104/m.test(rqRaw) &&
     ['enabled', 'tool_description', 'context', 'run', 'load', 'parse_query', 'execute', 'sort_rows', 'row_pass', 'compare'].every((k) => rqM[k]) &&
     rqRaw.split('\n').every((l) => l.length <= 255));
@@ -949,8 +1003,8 @@ console.log('\n[18] 11.4 报表结果全量分析：RESULT_QUERY V1.0 / AGENT_SE
   const bac = (ag2.match(/METHOD build_artifact_ctx\.[\s\S]*?ENDMETHOD\./) || [''])[0];
   check('AGENT V15.15：build_artifact_ctx 用 RESULT_QUERY=>context，不再按 gc_art_chars 截断', /^\* V15\.15 20261104/m.test(agRaw2) &&
     /zcl_ai_result_query=>context\(/.test(bac) && !/gc_art_chars/.test(bac) && /ev_all\s+= ev_all/.test(bac));
-  check('AGENT：五处 build_artifact_ctx 都取 ev_all 并记下 lv_art_id（V15.17 接力 +2）；Fiori 分析记 ls_fturn-artifact_id',
-    (ag2.match(/ev_all\s+= lv_art_all/g) || []).length === 5 && (ag2.match(/lv_art_id = (iv_focus_artifact_id|lv_art_latest|lv_rl_src)\./g) || []).length === 5 &&
+  check('AGENT：六处上下文加载（五处 build_artifact_ctx + 组合 analysis_context）都取 ev_all 并记下 lv_art_id；Fiori 分析记 ls_fturn-artifact_id',
+    (ag2.match(/ev_all\s+= lv_art_all/g) || []).length === 6 && (ag2.match(/lv_art_id\s+= (iv_focus_artifact_id|lv_art_latest|lv_rl_src)\./g) || []).length === 6 &&
     /lv_art_id\s+= ls_fturn-artifact_id\./.test(ag2));
   check('AGENT：query_result 在技能过滤之后加入；提示词白名单同步（iv_result_query = lv_rq_on）',
     /filter_tools\( EXPORTING is_skill = ls_skill CHANGING ct_tools = lt_allowed_tools \)\.[\s\S]{0,400}DATA\(lv_rq_on\)/.test(ag2) &&
@@ -1414,11 +1468,19 @@ console.log('\n[21] 报表接力：REPORT_RELAY V1.0 / ROUTER V1.0.9 / REGISTRY 
     check('SQL 查询多读一行探测截断，返回的数据行数仍受配置限制',
       /DATA\(lv_fetch_max\) = lv_max \+ 1\./.test(er) && /USING lv_fetch_max/.test(er) &&
       /IF lines\( rs_run-dataset-rows \) = lv_max\.\s*rs_run-dataset-truncated = abap_true\.\s*EXIT\./.test(er));
-    check('大明细 SQL 导出保障：brun_ds_json 放宽到 4000000；SQL 预检拒绝不扣 sql_execs；GUARD 次数默认 15 / 上限 30；系统说明告知行数与次数上限',
+    check('大明细 SQL 导出保障：brun_ds_json 放宽到 4000000；SQL 预检拒绝不扣 sql_execs；GUARD 次数默认 30 / 上限 60；系统说明告知行数与次数上限',
       /iv_max_chars = 4000000/.test(methodOf(ag2, 'brun_ds_json')) &&
       bt.indexOf('zcl_ai_sql_guard=>validate_sql(') < bt.indexOf('UPDATE zai_brun SET sql_execs = sql_execs + 1') &&
-      /gc_exec_default\s+TYPE i VALUE 15\./.test(g) && /IF rv_n > 30\./.test(g) &&
+      /gc_exec_default\s+TYPE i VALUE 30\./.test(g) && /IF rv_n > 60\./.test(g) &&
       /read_max_rows\( \)/.test(bs) && /read_max_exec\( \)/.test(bs) && /FULL OUTER JOIN/.test(bs));
+    check('SQL 扣次后从数据库取得实际余量；模型时限随 SAP 配置下发',
+      /sql_execs < @lv_max_sql\.[\s\S]*?SELECT SINGLE sql_execs[\s\S]*?COMMIT WORK\.[\s\S]*?sql_remaining":\{ lv_max_sql - lv_used_sql \}/.test(bt) &&
+      /model_timeout_ms = .*ls_cfg-timeout_sec/.test(bs) && /"modelTimeoutMs":\{ ls_out-model_timeout_ms \}/.test(hr));
+    const cbLoad = methodOf(codeOnly(read('ZCL_AI_COMBO_SERVICE.abap')), 'load_combo_dataset');
+    check('聚焦组合区分轻名片包与合并结果；查询未保存的组合明细时拒绝用局部明细代替全部',
+      /lv_fatype = zcl_ai_combo_service=>gc_art_type/.test(bs) && /result_id 为 \{ iv_focus_artifact_id \}/.test(bs) &&
+      /is_bundle\( iv_focus_artifact_id \)/.test(bs) && /lines\( es_ds-rows \) < es_ds-total/.test(cbLoad) &&
+      /lv_rcap = 60000\./.test(bt));
     check('域卡 V1.7：不再推荐 UNION ALL 合并；补零长度正好等于字段长度；业务问题先找报表',
       /V1\.7\s+20261109/.test(cRaw) && !/优先用 UNION ALL 合并/.test(cRaw) && /正好等于字段长度/.test(cRaw) && /【业务问题先找报表】/.test(cRaw));
     check('V15.27：报表清单带说明，超过 BROWSER_MAX_RPT 按相关度挑（skill_score + 事务码 +20）；系统说明写「先找报表」的做法',
@@ -1623,6 +1685,30 @@ console.log('\n[21] 报表接力：REPORT_RELAY V1.0 / ROUTER V1.0.9 / REGISTRY 
     /es_start-max_model\s*= read_cfg_int\( iv_key = 'BRUN_MAX_MODEL' iv_default = 100 iv_min = 5 iv_max = 200 \)\./.test(browserStart) &&
     /DATA lt_llm_calls TYPE tt_llm_call\./.test(agAnalyze) &&
     /it_calls\s*= lt_llm_calls/.test(agAnalyze));
+}
+
+// ---------- 20261229 库存权限修复 + 前端直连流式 + 多模态转发 ----------
+{
+  console.log('\n[20261229] 库存权限校验修复与前端直连/多模态接口');
+  const gdRaw2 = read('ZCL_AI_AGENT_GUARD.abap'), gd2 = codeOnly(gdRaw2);
+  const invRaw = read('ZCL_AI_INVENTORY_TOOLS.abap'), inv = codeOnly(invRaw);
+  const trRaw = read('ZCL_AI_TOOL_REGISTRY.abap'), tr = codeOnly(trRaw);
+  const htRaw2 = read('ZCL_AI_AGENT_HTTP.abap'), ht2 = codeOnly(htRaw2);
+  const agRaw3 = read('ZCL_AI_AGENT_SERVICE.abap'), ag3 = codeOnly(agRaw3);
+  const cpa = methodOf(gd2, 'check_plant_auth');
+  check('check_plant_auth：支持标准 MM 工厂对象（M_MATE_WRK/M_MSEG_WMB/M_MSEG_LGO/M_BEST_WRK）、表权限 MARD/MARC、管理员与配置开关',
+    /M_MATE_WRK/.test(cpa) && /M_MSEG_WMB/.test(cpa) && /M_MSEG_LGO/.test(cpa) && /M_BEST_WRK/.test(cpa) &&
+    /VIEW_AUTHORITY_CHECK/.test(cpa) && /INV_PLANT_AUTH/.test(cpa) && /zcl_ai_access=>is_admin/.test(cpa));
+  check('get_stock_snapshot：支持可选 lgort（仓码）精确筛选',
+    /iv_name = 'lgort'/.test(methodOf(inv, 'tool_stock_snapshot')) &&
+    /AND lgort = @lv_lgort/.test(methodOf(inv, 'tool_stock_snapshot')) &&
+    /name = 'lgort'/.test(methodOf(tr, 'get_tools')));
+  check('前端直连流式与多模态接口：/direct/model、/chat/save、/chat/send 已注册，密钥仅 BRUN_DIRECT_KEY=X 时下发，行长 ≤ 255',
+    ["'/direct/model'", "'/chat/save'", "'/chat/send'"].every(k => ht2.includes(k)) &&
+    /BRUN_DIRECT_KEY/.test(methodOf(ag3, 'brun_direct_llm')) &&
+    /browser_direct_cfg/.test(ag3) && /browser_chat_save/.test(ag3) && /browser_chat_send/.test(ag3) &&
+    [gdRaw2, invRaw, trRaw, htRaw2, agRaw3].every(r => r.split(/\r?\n/).every(l => l.length <= 255)) &&
+    ![gd2, inv, tr, ht2, ag3].some(c => /\bFINAL\(/.test(c)));
 }
 
 console.log('\n' + (fail === 0 ? '全部通过: ' + pass + ' 项' : '失败: ' + fail + ' 项 / 通过: ' + pass + ' 项'));

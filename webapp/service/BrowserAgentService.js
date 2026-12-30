@@ -289,9 +289,12 @@ sap.ui.define([
 				var oFB = that._folderBackend(LA);
 				var oRun = {
 					question: o.question,
+					images: Array.isArray(o.images) && o.images.length ? o.images : undefined,
 					history: o.history || [],
 					context: { sessionId: o.sessionId, scene: o.scene, modelId: o.modelId, think: !!o.think, skillId: o.skillId || "",
 						focusArtifactId: o.focusArtifactId || "" },
+					directLlm: o.directLlm && o.directLlm.enabled ? o.directLlm : undefined,
+					stream: !!(o.directLlm && o.directLlm.enabled),
 					folderBackend: oFB || undefined,
 					confirm: o.confirm,
 					ask: o.ask,
@@ -302,6 +305,13 @@ sap.ui.define([
 				};
 				if (that.useMock) {
 					oRun.client = BrowserAgentMock.createClient({ folder: !!oFB, scene: o.scene, sessionId: o.sessionId, mock: o.mock });
+					// 演示模式下开前端直连流式：复用 Mock 的流式响应，不发真实外网请求
+					if (oRun.directLlm) {
+						oRun.directLlm = Object.assign({}, oRun.directLlm, {
+							endpointUrl: "https://mock-direct-llm.local/v1/chat/completions",
+							fetch: oRun.client.modelFetch()
+						});
+					}
 				} else if (o.authHeader && o.authHeader()) {
 					oRun.client = LA.createSapClient({ base: cfg().path, authHeader: o.authHeader() });
 				}
@@ -324,6 +334,7 @@ sap.ui.define([
 					}
 					var res = that._result(r, sAnswer, aSteps, iTools, t0, "OK", "", o.modelId);
 					res.title = r.title || "";
+					res.streamed = !!r.streamed;
 					// 报表参数卡：和原 Agent 同形的任务字段，控制器照常挂内联参数卡（_updateTaskState / _attachAskCard）
 					// 回答区只接引擎选定的结果表。其余数据预览由过程事件挂到工具步骤。
 					if (r.datasets && r.datasets.length) {

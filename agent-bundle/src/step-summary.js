@@ -9,7 +9,7 @@ function parse(text) {
   try { return JSON.parse(t); } catch (e) {
     // SAP 裁剪过的 JSON 不完整：只取开头几个数字字段
     const o = {};
-    for (const k of ["total", "count", "total_rows", "rows_sent", "field_count", "rows_matched", "returned"]) {
+    for (const k of ["total", "count", "total_rows", "rows_sent", "field_count", "rows_matched", "returned", "total_lines", "start_line", "end_line", "hits"]) {
       const m = new RegExp(`"${k}"\\s*:\\s*(\\d+)`).exec(t);
       if (m) o[k] = Number(m[1]);
     }
@@ -52,16 +52,53 @@ function topGroups(o) {
 export function toolOk(text, status) {
   const t = String(text || "").trim();
   if (status === "error" || /^(Error|工具执行失败)/.test(t)) return false;
-  return !/^\{\s*"ok"\s*:\s*false\b/.test(t);
+  if (/^\{\s*"ok"\s*:\s*false\b/.test(t)) return false;
+  if (/^\{\s*"status"\s*:\s*"(?:DENIED|ERROR)"/i.test(t)) return false;
+  return true;
 }
 
 export function summarizeStep(tool, args, text, ok) {
   const a = args || {};
   const t = String(text || "");
-  if (!ok) return cut(t.replace(/^(工具执行失败：|Error:\s*)/, ""), 100) || "失败";
+  if (!ok) {
+    // 额外的重试指引留给模型，时间线只显示实际错误。
+    const first = t.split("\n")[0].replace(/^(工具执行失败：|Error:\s*)/, "");
+    const error = parse(first);
+    const failed = Array.isArray(error?.dataset) ? error.dataset[0] : error?.dataset;
+    return cut(error?.error || error?.message || error?.note || failed?.error || first, 100) || "失败";
+  }
   const o = parse(t);
-  if (o && o.ok === false) return cut(o.error || o.message || "失败", 100);
+  if (o && (o.ok === false || o.status === "DENIED" || o.status === "ERROR")) {
+    return cut(o.error || o.message || o.note || "失败", 100);
+  }
   switch (tool) {
+    case "resolve_material":
+      if (o && o.found != null) {
+        if (!o.found) return "未找到匹配料号";
+        if (o.found === 1 && Array.isArray(o.materials) && o.materials[0]?.matnr) {
+          const m = o.materials[0];
+          return `匹配 ${m.matnr}${m.mtart ? "（" + m.mtart + "）" : ""}`;
+        }
+        return `找到 ${n(o.found)} 个候选料号`;
+      }
+      break;
+    case "get_stock_snapshot":
+      if (o && o.location_rows != null) {
+        if (!o.location_rows) return "无库存记录";
+        const u = o.unit ? " " + o.unit : "";
+        return `${n(o.location_rows)} 个库位，非限制 ${n(o.totals?.labst)}${u}`;
+      }
+      break;
+    case "get_daily_movement":
+      if (o && Array.isArray(o.movements)) {
+        return o.movements.length ? `${n(o.movements.length)} 组收发` : "当日无收发";
+      }
+      break;
+    case "get_batch_stock":
+      if (o && Array.isArray(o.batches)) {
+        return o.batches.length ? `${n(o.batches.length)} 条批次` : "无批次库存";
+      }
+      break;
     case "search_tables":
       if (o && Array.isArray(o.tables)) {
         const names = o.tables.slice(0, 3).map(x => x && (x.name || x.tabname || x.TABNAME)).filter(Boolean);
@@ -76,7 +113,8 @@ export function summarizeStep(tool, args, text, ok) {
     case "call_function":
       if (o) {
         const s = dsText(o.dataset || o.datasets);
-        if (s) return s + (o.name ? `（${cut(o.name, 30)}）` : "");
+        if (s) return s + (o.name ? `（${cut(o.name, 30)}）` : "") +
+          (tool === "run_sql" && Number.isInteger(o.sql_remaining) ? " · SQL 剩余 " + o.sql_remaining + " 次" : "");
       }
       break;
     case "query_result":
@@ -144,6 +182,11 @@ export function summarizeStep(tool, args, text, ok) {
       return cut(e ? e[1] : t, 80);
     }
     case "read_program_source": {
+      if (o?.hits != null) return "搜索源码，命中 " + n(o.hits) + " 处" + (o.more_hits ? "（仅展示部分）" : "");
+      if (o?.start_line && o?.end_line) {
+        return "读了第 " + n(o.start_line) + "–" + n(o.end_line) + " 行" +
+          (o.total_lines ? "（共 " + n(o.total_lines) + " 行）" : "") + (o.source_truncated ? "，来源有截断" : "");
+      }
       const m = /"total_lines"\s*:\s*(\d+)|共\s*(\d+)\s*行/.exec(t);
       return m ? `读了源码（共 ${n(m[1] || m[2])} 行）` : `读了源码（${n(t.length)} 字）`;
     }
@@ -174,6 +217,15 @@ export function summarizeStep(tool, args, text, ok) {
 /** 工具行上显示的主要参数（一个，过长截断） */
 export function mainArg(tool, args) {
   const a = args || {};
+  if (tool === "resolve_material") {
+    return cut([a.material_hint, a.plant].filter(Boolean).join(" · "), 80);
+  }
+  if (tool === "get_stock_snapshot" || tool === "get_daily_movement" || tool === "get_batch_stock") {
+    return cut([a.material, a.plant, a.lgort, a.posting_date].filter(Boolean).join(" · "), 80);
+  }
+  if (tool === "read_program_source") {
+    return cut((a.name || "") + (a.keyword ? " · 搜索「" + a.keyword + "」" : a.start_line > 1 ? " · 第 " + a.start_line + " 行起" : ""), 80);
+  }
   if (/^adt_/.test(tool)) {
     if (tool === "adt_run_sql") return cut(a.purpose || String(a.sql || "").replace(/\s+/g, " "), 80);
     const obj = a.object || a.query || a.package || "";

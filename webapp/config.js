@@ -56,5 +56,18 @@ window.ZAI_CONFIG = {
                 defaultOn: false,
                 /* 20261108：「新引擎」开关放在输入框下（true）还是只在设置里（false，默认） */
                 toggleInInput: false
+        },
+
+        /* 20261229：前端直连模型（流式输出）
+         *  enabled：true = 默认开启前端直接请求模型并走 SSE 流式输出（不经 SAP 转发模型）
+         *  endpointUrl：留空 = 自动使用当前所选模型在 SAP 里配置的 EndpointUrl；
+         *               也可填同源反代路径（如 "/llm/v1/chat/completions"）避免跨域
+         *  apiKey / authType / apiModel：留空则沿用所选模型配置或「设置 → 连接」里的填写 */
+        directLlm: {
+                enabled: false,
+                endpointUrl: "",
+                apiKey: "",
+                authType: "",
+                apiModel: ""
         }
 };

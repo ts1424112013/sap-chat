@@ -331,7 +331,57 @@ sap.ui.define([], function () {
 			var sTcode = "";
 			var aDefs = [];
 			var root = window.location.origin + ROOT;
-			var fnResp = function (oBody) {
+			var fnResp = function (oBody, bStream) {
+				if (bStream && typeof ReadableStream === "function" && typeof TextEncoder === "function") {
+					var oChoice = oBody && oBody.choices && oBody.choices[0];
+					var oMsg = (oChoice && oChoice.message) || {};
+					var aEvs = [];
+					var sId = oBody.id || ("mock-" + Date.now());
+					var iCreated = oBody.created || Math.floor(Date.now() / 1000);
+					var sMod = oBody.model || "mock";
+					if (oMsg.reasoning_content) {
+						(String(oMsg.reasoning_content).match(/[\s\S]{1,10}/g) || []).forEach(function (sChunk) {
+							aEvs.push({ id: sId, object: "chat.completion.chunk", created: iCreated, model: sMod,
+								choices: [{ index: 0, delta: { role: "assistant", reasoning_content: sChunk }, finish_reason: null }] });
+						});
+					}
+					if (oMsg.content) {
+						(String(oMsg.content).match(/[\s\S]{1,10}/g) || []).forEach(function (sChunk) {
+							aEvs.push({ id: sId, object: "chat.completion.chunk", created: iCreated, model: sMod,
+								choices: [{ index: 0, delta: { role: "assistant", content: sChunk }, finish_reason: null }] });
+						});
+					}
+					if (oMsg.tool_calls && oMsg.tool_calls.length) {
+						aEvs.push({ id: sId, object: "chat.completion.chunk", created: iCreated, model: sMod,
+							choices: [{ index: 0, delta: { role: "assistant", tool_calls: oMsg.tool_calls.map(function (tc, idx) {
+								return { index: idx, id: tc.id, type: tc.type || "function", "function": tc["function"] };
+							}) }, finish_reason: "tool_calls" }] });
+					} else {
+						aEvs.push({ id: sId, object: "chat.completion.chunk", created: iCreated, model: sMod,
+							choices: [{ index: 0, delta: {}, finish_reason: oChoice ? oChoice.finish_reason : "stop" }] });
+					}
+					if (oBody.usage) {
+						aEvs.push({ id: sId, object: "chat.completion.chunk", created: iCreated, model: sMod, choices: [], usage: oBody.usage });
+					}
+					var oEnc = new TextEncoder();
+					var iPos = 0;
+					var oStream = new ReadableStream({
+						pull: function (ctl) {
+							if (iPos < aEvs.length) {
+								var oEv = aEvs[iPos++];
+								return new Promise(function (r) {
+									setTimeout(function () {
+										ctl.enqueue(oEnc.encode("data: " + JSON.stringify(oEv) + "\n\n"));
+										r();
+									}, 16);
+								});
+							}
+							ctl.enqueue(oEnc.encode("data: [DONE]\n\n"));
+							ctl.close();
+						}
+					});
+					return Promise.resolve(new Response(oStream, { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } }));
+				}
 				return Promise.resolve(new Response(JSON.stringify(oBody), { status: 200, headers: { "Content-Type": "application/json" } }));
 			};
 			var wait = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
@@ -370,6 +420,12 @@ sap.ui.define([], function () {
 					if (oT) {
 						sKind = "FIORI_ANALYZE";
 						sFioriText = mock.fioriAnalysis && oT.run ? mock.fioriAnalysis(oT.run) : "（演示）已同意分析。";
+					} else if (p && p.focusArtifactId && mock.comboRun) {
+						var oCR = mock.comboRun(p.focusArtifactId);
+						if (oCR) {
+							sKind = "COMBO_ANALYZE";
+							sFioriText = mock.comboAnalysis ? mock.comboAnalysis(oCR, sQuestion) : "（演示）已读取多报表轻名片。";
+						}
 					}
 					return Promise.all([safe(mock.reportDefs), safe(mock.skills)]).then(function (a) {
 						aDefs = (a[0] && a[0].defs) || [];
@@ -379,7 +435,7 @@ sap.ui.define([], function () {
 							return { id: s.id, name: s.name, description: s.description, body: s.body };
 						});
 						var bDataScene = scene === "DATA" || scene === "AUTO";
-						if (sKind === "FIORI_ANALYZE") {
+						if (sKind === "FIORI_ANALYZE" || sKind === "COMBO_ANALYZE") {
 							// 已定
 						} else if (bRptScene && /执行|跑一下|跑个|开.*报表|报表参数/.test(sQuestion)) {
 							sKind = "REPORT";
@@ -559,7 +615,7 @@ sap.ui.define([], function () {
 							// 问题里提到「技能」且系统提示里列了技能 → 第一步先读技能
 							var mSkill = /技能/.test(sQuestion) && /(\/(?:SAP技能|\.lingxi\/技能)\/[^\s)`'"]+\/SKILL\.md)/.exec(sSys);
 							var iOff = mSkill ? 1 : 0;
-							if (sKind === "FIORI_ANALYZE") {
+							if (sKind === "FIORI_ANALYZE" || sKind === "COMBO_ANALYZE") {
 								calls = null;   // 结果上下文已在系统说明里（演示：直接给统计解读）
 							} else if (mSkill && iStep === 0) {
 								calls = [call("read_file", { file_path: mSkill[1] })];
@@ -579,17 +635,27 @@ sap.ui.define([], function () {
 								calls = o.folder ? scriptFolder(iStep - iOff, aMsgs, sQuestion) : scriptNoFolder(iStep - iOff, aMsgs, sQuestion);
 							}
 							if (!calls) {
-								sText = sKind === "FIORI_ANALYZE" ? sFioriText : answer(aMsgs, sQuestion, o.folder, sKind);
+								sText = (sKind === "FIORI_ANALYZE" || sKind === "COMBO_ANALYZE") ? sFioriText : answer(aMsgs, sQuestion, o.folder, sKind);
 							}
 						}
-						return wait(calls ? 600 : 400).then(function () {
+						var bHasImg = aMsgs.some(function (m) {
+							return m && m.role === "user" && Array.isArray(m.content) &&
+								m.content.some(function (p) { return p && p.type === "image_url"; });
+						});
+						if (bHasImg && !calls && !sText) {
+							sText = "已收到你粘贴的图片（演示模式）。真实模型会根据图片内容结合 SAP 工具进行识别与分析。";
+						} else if (bHasImg && sText && sText.indexOf("图片") < 0) {
+							sText = "已收到你附带的图片。\n\n" + sText;
+						}
+						return wait(calls ? 500 : 260).then(function () {
 							return fnResp({
 								id: "mock-" + Date.now(), object: "chat.completion", created: Math.floor(Date.now() / 1000), model: "mock",
 								choices: [{ index: 0, finish_reason: calls ? "tool_calls" : "stop",
-									message: calls ? { role: "assistant", content: narrate(sKind, iStep, calls), tool_calls: calls } : { role: "assistant", content: sText } }],
+									message: calls ? { role: "assistant", content: narrate(sKind, iStep, calls), tool_calls: calls }
+										: { role: "assistant", reasoning_content: oReq.stream ? "已整理完工具结果，准备直接流式输出回答。" : "", content: sText } }],
 								// 演示：按请求体大小粗估用量（界面的上下文用量条）
 								usage: { prompt_tokens: Math.round(((init && init.body) || "").length / 2.5), completion_tokens: 40, total_tokens: 0 }
-							});
+							}, !!oReq.stream);
 						});
 					};
 				}

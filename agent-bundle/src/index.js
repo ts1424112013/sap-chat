@@ -10,7 +10,7 @@
  *   4. SAP /run/finish 落会话与审计。
  */
 import { createDeepAgent, CompositeBackend, StateBackend, createSummarizationMiddleware } from "deepagents/browser";
-import { ChatOpenAI } from "@langchain/openai";
+import { ChatOpenAI, ChatOpenAICompletions } from "@langchain/openai";
 import { tool } from "@langchain/core/tools";
 import { todoListMiddleware } from "langchain";
 import { createSapClient, SapAgentError } from "./sap-client.js";
@@ -24,7 +24,7 @@ import { buildXlsx, buildDocx, officeToText, parseCsv, csvValue, resultSheet } f
 import { lintAbap, lintText } from "./abap-lint.js";
 import { withTableRefs, withoutTableRefs, selectResultTables, mergeDatasetBatches } from "./result-tables.js";
 
-export const VERSION = "0.17.0";
+export const VERSION = "0.19.0";
 export const MEMORY_FILE = "/灵犀记忆.md";
 /** 记忆上限（字符）：超过时只载入前这么多，回答后让模型整理一次 */
 export const MEMORY_MAX_CHARS = 6000;
@@ -39,6 +39,8 @@ const builtinCache = { version: "", list: [] };
 /** 文件夹自带的技能：.lingxi/技能/<名字>/SKILL.md */
 export const FOLDER_SKILL_DIR = "/.lingxi/技能/";
 const MAX_TOOL_CHARS = 60000;
+// 模型网关约 300 秒，给 SAP 转发和响应传输留出余量。每次请求独立计时。
+const DEFAULT_MODEL_TIMEOUT_MS = 360000;
 const MODEL_GATEWAY_TIMEOUT = "HTTP 504 模型网关响应超时，请重新连接。";
 const CARD_TOOL_TEXT = "参数卡已经显示给用户。本次运行到此结束，不要再调用工具。";
 
@@ -553,7 +555,61 @@ export function enrichReportCard(card, args, ctx = {}) {
   return card;
 }
 
-function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBackend, cardCtx, resultTables) {
+// 只在本次运行内复用 SAP 只读结果。保留完整工具回复与原结果表编号，不缓存错误或写入动作。
+function createRunReads() {
+  const reads = new Map();
+  const reused = new Set();
+  let sqlRemaining = Infinity;
+  function keyFor(name, args) {
+    if (name === "run_sql" && typeof args.sql === "string" && args.sql.trim()) {
+      // purpose 只是展示名。保留 SQL 大小写和字符串内的空格。
+      const { purpose, ...query } = args;
+      return name + stableArgs({ ...query, sql: args.sql.trim() });
+    }
+    if (name === "read_program_source" && typeof args.name === "string") {
+      return name + stableArgs({ ...args, name: args.name.trim().toUpperCase(),
+        start_line: String(args.start_line || 1), keyword: String(args.keyword || "").trim() });
+    }
+    if (name === "describe_table" && typeof args.table === "string") {
+      return name + stableArgs({ ...args, table: args.table.trim().toUpperCase() });
+    }
+    return "";
+  }
+  return {
+    reused,
+    get sqlDone() { return sqlRemaining === 0; },
+    async invoke(name, args, config, execute) {
+      const key = keyFor(name, args || {});
+      if (key && reads.has(key)) {
+        const value = await reads.get(key);
+        if (toolOk(value) && config?.toolCall?.id) reused.add(config.toolCall.id);
+        // 旧查询的剩余次数可能已经过期，不能让模型把它当作新的额度。
+        return name === "run_sql" && Number.isFinite(sqlRemaining)
+          ? value.replace(/^(\{\s*"ok"\s*:\s*true\s*,\s*"sql_remaining"\s*:\s*)\d+/, (_, prefix) => prefix + sqlRemaining)
+          : value;
+      }
+      if (name === "run_sql" && !sqlRemaining) return "工具执行失败：本次运行 SQL 执行次数已达上限。" + QUOTA_HINT;
+      if (!key) return execute(args, config);
+      const pending = execute(args, config);
+      reads.set(key, pending);
+      let value;
+      try {
+        value = await pending;
+        if (name === "run_sql") {
+          // 取最小值，防止并行响应乱序把已经用完的配额改回去。兼容尚未下发余量的 SAP。
+          const left = /^\{\s*"ok"\s*:\s*(?:true|false)\s*,\s*"sql_remaining"\s*:\s*(\d+)/.exec(value);
+          if (left) sqlRemaining = Math.min(sqlRemaining, Number(left[1]));
+          if (!toolOk(value) && QUOTA_RE.test(value)) sqlRemaining = 0;
+        }
+        return value;
+      } finally {
+        if (!value || !toolOk(value)) reads.delete(key);
+      }
+    }
+  };
+}
+
+function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBackend, cardCtx, resultTables, reads) {
   // 同一轮并行 describe_table 时串行发给 SAP，避免并发更新 ZAI_BRUN-DESC_TABS 互相覆盖
   let descQueue = Promise.resolve();
   const describedTables = new Set();
@@ -575,8 +631,7 @@ function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBack
         additionalProperties: { type: "string" }
       };
     }
-    return tool(
-      async (args, config) => {
+    const execute = async (args, config) => {
         const requestId = rid();
         let lint = "";
         if (t.name === ABAP_CHECK_TOOL) {
@@ -645,7 +700,9 @@ function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBack
           extraHint += "\n（提示：系统按本次运行单独校验 describe_table 记录，请先调用 describe_table 确认该表，不要原样重试 run_sql。）";
         }
         return withTableRefs((lint ? out + "\n\n" + lint : out) + extraHint, ids, resultTables);
-      },
+    };
+    return tool(
+      (args, config) => reads.invoke(t.name, args, config, execute),
       {
         name: t.name,
         description: t.description || t.name,
@@ -1055,6 +1112,7 @@ export function compactSteps(trace, usage) {
         if (!e.cancel) out.push({ k: "note", st: "OK", text: ("问：" + String(e.question || "").slice(0, 120) + " → " + String(e.answer || "")).slice(0, 300) });
         break;
       case "compacted": out.push({ k: "note", text: e.scope === "chat" ? "已压缩较早的聊天记录" : "对话较长，已自动压缩" }); break;
+      case "model_retry": out.push({ k: "note", text: e.message }); break;
       case "card": out.push({ k: "card", tool: e.tool || "" }); break;
       default: break;
     }
@@ -1079,13 +1137,158 @@ export function lastCallInit(init) {
   } catch (e) { return init; }
 }
 
-/** 主模型的 fetch：数调用次数（与 SAP 的 BRUN_MAX_MODEL 同口径），第 max 次改成收尾请求；max = 0 不限 */
+/** SAP 在转发前就扣一次调用。重试也占次数，第 max 次只收尾，max = 0 不限。 */
 export function budgetFetch(baseFetch, max) {
   let n = 0;
-  return (input, init) => {
+  const send = (input, init) => {
     n++;
     return baseFetch(input, max > 0 && n >= max ? lastCallInit(init) : init);
   };
+  send.hasBudget = () => !(max > 0 && n >= max);
+  return send;
+}
+
+/** 构造直接请求模型网关的 fetch（绕过 SAP 转发，支持 SSE 流式与思考参数降级重试） */
+export function resolveDirectLlm(override, serverDirect, think) {
+  if (!override || !override.enabled) return null;
+  const srv = serverDirect && typeof serverDirect === "object" ? serverDirect : {};
+  const endpointUrl = String(override.endpointUrl || srv.endpointUrl || "").trim();
+  if (!endpointUrl && typeof override.fetch !== "function") return null;
+  const modelType = String(override.modelType || srv.modelType || "OPENAI").toUpperCase();
+  if (modelType === "OLLAMA") return null;
+  let thinkMode = String(override.thinkMode || srv.thinkMode || "").toUpperCase();
+  if (thinkMode && /^(DS|QW)[01]$/.test(thinkMode) && typeof think === "boolean") {
+    thinkMode = thinkMode.slice(0, 2) + (think ? "1" : "0");
+  }
+  return {
+    endpointUrl: endpointUrl || "https://direct-llm.local/v1/chat/completions",
+    apiModel: String(override.apiModel || srv.apiModel || "").trim(),
+    modelType,
+    authType: String(override.authType || srv.authType || "NONE").toUpperCase(),
+    apiKey: String(override.apiKey || srv.apiKey || ""),
+    temperature: override.temperature != null ? Number(override.temperature)
+      : (srv.temperature != null ? Number(srv.temperature) : null),
+    maxTokens: Number(override.maxTokens || srv.maxTokens || 0) || 4096,
+    thinkMode,
+    fetch: typeof override.fetch === "function" ? override.fetch : null
+  };
+}
+
+export function createDirectFetch(direct) {
+  const baseFetch = direct.fetch || fetch;
+  return async (_input, init = {}) => {
+    const h = new Headers(init.headers || {});
+    h.delete("authorization");
+    h.delete("x-api-key");
+    h.set("Content-Type", "application/json");
+    if (direct.apiKey) {
+      if (direct.authType === "X_API_KEY") h.set("x-api-key", direct.apiKey);
+      else if (direct.authType !== "NONE") h.set("Authorization", `Bearer ${direct.apiKey}`);
+    }
+    let bodyObj = null;
+    if (typeof init.body === "string") {
+      try { bodyObj = JSON.parse(init.body); } catch { bodyObj = null; }
+    }
+    const buildBody = (withExtras) => {
+      if (!bodyObj || typeof bodyObj !== "object") return init.body;
+      const out = { ...bodyObj };
+      if (direct.apiModel) out.model = direct.apiModel;
+      if (!out.max_tokens && direct.maxTokens > 0) out.max_tokens = direct.maxTokens;
+      if (withExtras && /^(DS|QW)[01]$/.test(direct.thinkMode || "")) {
+        const on = direct.thinkMode.endsWith("1");
+        out.chat_template_kwargs = direct.thinkMode.startsWith("DS")
+          ? { thinking: on } : { enable_thinking: on };
+      } else {
+        delete out.chat_template_kwargs;
+      }
+      if (!withExtras) delete out.stream_options;
+      return JSON.stringify(out);
+    };
+    const sendOnce = async (withExtras) => {
+      try {
+        return await baseFetch(direct.endpointUrl, { ...init, headers: h, body: buildBody(withExtras) });
+      } catch (err) {
+        if (init.signal && init.signal.aborted) throw err;
+        const detail = (err && err.message) || String(err);
+        throw new SapAgentError(
+          `前端直连模型请求失败（可能是跨域 CORS 未放行、地址不可达或 HTTPS 页面请求了 HTTP 地址：${direct.endpointUrl}；${detail}）。可在设置中关闭「前端直连流式」切回 SAP 转发。`,
+          0
+        );
+      }
+    };
+    let res = await sendOnce(true);
+    if ((res.status === 400 || res.status === 422) && bodyObj &&
+        (/^(DS|QW)[01]$/.test(direct.thinkMode || "") || bodyObj.stream_options)) {
+      res = await sendOnce(false);
+    }
+    if (res.ok) return res;
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { /* 非 JSON */ }
+    if (data && data.error && data.error.message) {
+      return new Response(text, { status: res.status, headers: { "Content-Type": "application/json" } });
+    }
+    const message = (data && data.message) || `模型接口返回 HTTP ${res.status}`;
+    return new Response(JSON.stringify({ error: { message, type: "direct_llm_error" } }), {
+      status: res.status,
+      headers: { "Content-Type": "application/json" }
+    });
+  };
+}
+
+/** 拆开回答开头的 <think>…</think> 块（兼容把思考写在 content 里的网关） */
+function splitInlineThink(text) {
+  const s = String(text || "");
+  const m = /^\s*<think>([\s\S]*?)<\/think>\s*/i.exec(s);
+  if (!m) return { think: "", content: s };
+  return { think: m[1].trim(), content: s.slice(m[0].length) };
+}
+
+// 只重试本次模型调用。每次都由 SDK 新建超时计时器，工具和整轮任务不重跑。
+// 每次模型请求最多补发一次。不同工具和子任务共用整轮上限，持续超时直接保留进度。
+function createRunModel(runInfo, client, signal, track, reads, direct, streaming) {
+  const baseFetch = direct ? createDirectFetch(direct) : client.modelFetch(runInfo.runId);
+  const send = budgetFetch(baseFetch, runInfo.limits?.maxModelCalls || 0);
+  const baseURL = direct
+    ? direct.endpointUrl.replace(/\/chat\/completions\/?$/, "") || "https://direct-llm.local/v1"
+    : client.root;
+  const fields = {
+    model: (direct && direct.apiModel) || runInfo.model || "lingxi",
+    apiKey: (direct && direct.apiKey) || "sap-session",
+    temperature: (direct && direct.temperature != null) ? direct.temperature
+      : (runInfo.temperature != null ? runInfo.temperature : 0.2),
+    maxRetries: 0,
+    timeout: runInfo.limits?.modelTimeoutMs || DEFAULT_MODEL_TIMEOUT_MS,
+    streaming: !!streaming,
+    streamUsage: !!streaming,
+    configuration: { baseURL, fetch: send, dangerouslyAllowBrowser: true }
+  };
+  let retries = 0;
+  class RunCompletions extends ChatOpenAICompletions {
+    async completionWithRetry(request, options) {
+      if (reads.sqlDone && request.tools?.some(t => t.function?.name === "run_sql")) {
+        request = { ...request, tools: request.tools.filter(t => t.function?.name !== "run_sql") };
+        if (!request.tools.length) {
+          delete request.tools;
+          delete request.tool_choice;
+        }
+      }
+      const started = Date.now();
+      try {
+        return await super.completionWithRetry(request, options);
+      } catch (error) {
+        const stopped = () => signal.aborted || options?.signal?.aborted;
+        if (error.status !== 504 || retries >= 2 || stopped() || !send.hasBudget()) throw error;
+        retries++;
+        const seconds = Math.round((Date.now() - started) / 1000);
+        track({ type: "model_retry", message: `模型请求超时（HTTP 504，耗时 ${seconds} 秒），保留当前进度，自动重试一次。` });
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (stopped() || !send.hasBudget()) throw error;
+        return super.completionWithRetry(request, options);
+      }
+    }
+  }
+  return new ChatOpenAI({ ...fields, completions: new RunCompletions(fields) });
 }
 
 /**
@@ -1159,9 +1362,13 @@ export async function run(o) {
   const track = e => { trace.push({ ...e, at: Date.now() - started }); emit(e); };
 
   emit({ type: "phase", phase: "start" });
+  const imgs = Array.isArray(o.images)
+    ? o.images.filter(x => x && typeof x.dataUrl === "string" && /^data:image\//i.test(x.dataUrl)).slice(0, 6)
+    : [];
+  const sapQuestion = String(o.question || "").trim() || (imgs.length ? `[图片 × ${imgs.length}] 请查看并分析图片内容` : "");
   const runInfo = await client.startRun({
     sessionId: ctx.sessionId || "", scene: ctx.scene || "", modelId: ctx.modelId || "",
-    question: o.question, think: !!ctx.think, skillId: ctx.skillId || "",
+    question: sapQuestion, think: !!ctx.think, skillId: ctx.skillId || "",
     focusArtifactId: ctx.focusArtifactId || "",
     builtinVersion: builtinCache.version,
     chatContext: true,
@@ -1238,7 +1445,7 @@ export async function run(o) {
     finished = await saveFinish(finishPayload) || finished;
   };
   try {
-    return await executeRun(o, { runInfo, client, inner, trace, changes, started, emit, track, publishRecovery, finish });
+    return await executeRun({ ...o, images: imgs, question: sapQuestion }, { runInfo, client, inner, trace, changes, started, emit, track, publishRecovery, finish });
   } catch (e) {
     if (finishPayload) throw e;
     const status = o.signal && o.signal.aborted ? "CANCELLED" : "ERROR";
@@ -1291,19 +1498,24 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
     };
   }
 
-  const model = new ChatOpenAI({
-    model: runInfo.model || "lingxi",
-    apiKey: "sap-session",
-    temperature: runInfo.temperature != null ? runInfo.temperature : 0.2,
-    maxRetries: 0,
-    timeout: (runInfo.limits && runInfo.limits.modelTimeoutMs) || 240000,
-    streaming: false,
-    configuration: {
-      baseURL: client.root,
-      fetch: budgetFetch(client.modelFetch(runInfo.runId), (runInfo.limits && runInfo.limits.maxModelCalls) || 0),
-      dangerouslyAllowBrowser: true
-    }
-  });
+  const reads = createRunReads();
+  const direct = resolveDirectLlm(o.directLlm, runInfo.directLlm, o.context && o.context.think);
+  const useStream = !!(direct || o.stream);
+  const model = createRunModel(runInfo, client, inner.signal, track, reads, direct, useStream);
+  const makeAuxiliaryModel = (extra) => {
+    const auxFetch = direct ? createDirectFetch(direct) : client.modelFetch(runInfo.runId);
+    const auxBaseURL = direct
+      ? direct.endpointUrl.replace(/\/chat\/completions\/?$/, "") || "https://direct-llm.local/v1"
+      : client.root;
+    return new ChatOpenAI({
+      model: (direct && direct.apiModel) || runInfo.model || "lingxi",
+      apiKey: (direct && direct.apiKey) || "sap-session",
+      maxRetries: 0,
+      streaming: false,
+      ...extra,
+      configuration: { baseURL: auxBaseURL, fetch: auxFetch, dangerouslyAllowBrowser: true }
+    });
+  };
 
   // 技能：SAP 下发的（只读目录）+ 文件夹里 .lingxi/技能/ 下的（项目自带做法）
   const sapSkills = skillFiles(runInfo.skills);
@@ -1397,7 +1609,7 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
     texts: [...trace.filter(x => x && x.type === "say").map(x => x.text).reverse(), o.question || ""],
     onReadResult: text => readResultDatasets.push(...parseReadResultDatasets(text))
   });
-  const tools = buildSapTools(client, runInfo, emit, inner.signal, onCard, onDatasets, folderBackend, cardCtx, resultTables);
+  const tools = buildSapTools(client, runInfo, emit, inner.signal, onCard, onDatasets, folderBackend, cardCtx, resultTables, reads);
   if (folderBackend && !(folderBackend.opts && folderBackend.opts.readOnly)) tools.push(buildDeleteTool(folderBackend), ...buildOfficeTools(folderBackend, resultTables));
   const canExport = !!(folderBackend && runInfo.export);
   if (canExport) tools.push(buildExportTool(client, runInfo, folderBackend, inner.signal, o.question));
@@ -1468,7 +1680,16 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
     question += "\n\n请根据上一轮的进度说明和原任务继续。已完成的写入、删除和提交不要重复执行。只补读取继续所必需的内容，剩余写入仍按当前确认流程处理。";
     question += " 需要引用或修改本地文件时，先读取文件的当前内容。";
   }
-  messages.push({ role: "user", content: question });
+  const imgs = Array.isArray(o.images) ? o.images : [];
+  if (imgs.length) {
+    const parts = [{ type: "text", text: question || "请查看并分析这张图片。" }];
+    for (const img of imgs) {
+      parts.push({ type: "image_url", image_url: { url: img.dataUrl } });
+    }
+    messages.push({ role: "user", content: parts });
+  } else {
+    messages.push({ role: "user", content: question });
+  }
   const config = { configurable: { thread_id: runInfo.runId }, recursionLimit: (runInfo.limits && runInfo.limits.recursionLimit) || 120, signal: inner.signal };
 
   const skillsUsed = new Map();
@@ -1496,17 +1717,94 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
 
   const callArgs = {};
   const failGuard = createFailGuard();
+  let sqlQuotaSeen = false;
   let loopStop = null;
   let lastModelAt = Date.now();
   let answer = "";
+  let streamedAnswer = false;
   let datasets = [];
   let status = "OK";
   let errorMsg = "";
   let httpStatus = 0;
   try {
     {
-      const stream = await agent.stream({ messages }, { ...config, streamMode: "updates" });
-      for await (const chunk of stream) {
+      const streamModes = useStream ? ["updates", "messages"] : "updates";
+      const stream = await agent.stream({ messages }, { ...config, streamMode: streamModes });
+      let inThinkTag = false;
+      let tagBuf = "";
+      let streamStartedText = false;
+      let streamStartedThink = false;
+      const resetStreamTurn = () => {
+        inThinkTag = false;
+        tagBuf = "";
+        streamStartedText = false;
+        streamStartedThink = false;
+      };
+      const feedContentDelta = (delta) => {
+        if (!delta) return;
+        let s = tagBuf + delta;
+        tagBuf = "";
+        while (s) {
+          if (inThinkTag) {
+            const closeIdx = s.toLowerCase().indexOf("</think>");
+            if (closeIdx >= 0) {
+              const part = s.slice(0, closeIdx);
+              if (part) { streamStartedThink = true; emit({ type: "think_delta", text: part }); }
+              inThinkTag = false;
+              s = s.slice(closeIdx + 8);
+              continue;
+            }
+            const keep = s.length >= 7 ? 7 : s.length;
+            const safe = s.slice(0, s.length - keep);
+            tagBuf = s.slice(s.length - keep);
+            if (safe) { streamStartedThink = true; emit({ type: "think_delta", text: safe }); }
+            break;
+          } else {
+            if (!streamStartedText && !streamStartedThink) {
+              const openIdx = s.toLowerCase().indexOf("<think>");
+              if (openIdx >= 0 && !/\S/.test(s.slice(0, openIdx))) {
+                inThinkTag = true;
+                s = s.slice(openIdx + 7);
+                continue;
+              }
+              if (/^\s*<t?h?i?n?k?$/i.test(s)) {
+                tagBuf = s;
+                break;
+              }
+            }
+            streamStartedText = true;
+            emit({ type: "text_delta", text: s });
+            break;
+          }
+        }
+      };
+      const flushTagBuf = () => {
+        if (!tagBuf) return;
+        const left = tagBuf;
+        tagBuf = "";
+        if (inThinkTag) { streamStartedThink = true; emit({ type: "think_delta", text: left }); }
+        else { streamStartedText = true; emit({ type: "text_delta", text: left }); }
+      };
+      for await (const rawItem of stream) {
+        const isTuple = useStream && Array.isArray(rawItem) && rawItem.length === 2;
+        const mode = isTuple ? rawItem[0] : "updates";
+        const payload = isTuple ? rawItem[1] : rawItem;
+        if (mode === "messages") {
+          const [msgChunk, meta] = Array.isArray(payload) ? payload : [];
+          const node = String((meta && meta.langgraph_node) || "");
+          if (/summariz/i.test(node)) continue;
+          const mTy = msgType(msgChunk);
+          if (mTy !== "ai" && mTy !== "AIMessageChunk") continue;
+          const rcDelta = (msgChunk.additional_kwargs && (msgChunk.additional_kwargs.reasoning_content || msgChunk.additional_kwargs.reasoning)) || "";
+          if (typeof rcDelta === "string" && rcDelta) {
+            streamStartedThink = true;
+            emit({ type: "think_delta", text: rcDelta });
+          }
+          const txtDelta = typeof msgChunk.content === "string" ? msgChunk.content : "";
+          if (txtDelta) feedContentDelta(txtDelta);
+          continue;
+        }
+        const chunk = payload;
         for (const [, upd] of Object.entries(chunk || {})) {
           if (!upd || typeof upd !== "object") continue;
           if (Array.isArray(upd.todos)) track({ type: "todos", todos: upd.todos.map(t => ({ content: t.content, status: t.status })) });
@@ -1518,16 +1816,26 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
           for (const m of msgs) {
             const ty = msgType(m);
             if (ty === "ai") {
-              // 深度思考（DeepSeek 的 reasoning_content）：单独交给界面，默认收起；不进会话正文
-              const rc = m.additional_kwargs && m.additional_kwargs.reasoning_content;
+              flushTagBuf();
+              const wasStreamedText = streamStartedText;
+              resetStreamTurn();
+              sqlQuotaSeen = false;
+              // 深度思考（DeepSeek 的 reasoning_content 或正文开头 <think>）：单独交给界面，默认收起；不进会话正文
+              const rawT = textOf(m);
+              const splitT = splitInlineThink(rawT);
+              const rc = [
+                m.additional_kwargs && (m.additional_kwargs.reasoning_content || m.additional_kwargs.reasoning),
+                splitT.think
+              ].filter(x => typeof x === "string" && x.trim()).join("\n\n");
               const now = Date.now();
-              if (typeof rc === "string" && rc.trim()) track({ type: "think", text: rc.trim(), ms: now - lastModelAt });
+              if (rc) track({ type: "think", text: rc.trim(), ms: now - lastModelAt });
               lastModelAt = now;
               // 真实用量（网关返回 usage 时）：界面据此显示上下文用了多少
               const um = m.usage_metadata;
               if (um && um.input_tokens) emit({ type: "usage", input: um.input_tokens, output: um.output_tokens || 0, ctx: ctxPlan.ctx });
               const calls = m.tool_calls || [];
-              const t = textOf(m);
+              const t = splitT.content;
+              if (calls.length && wasStreamedText) emit({ type: "stream_reset" });
               if (calls.length && t && t.trim()) track({ type: "say", text: t.trim() });
               for (const c of calls) {
                 if (c.name === "write_todos") continue;
@@ -1537,14 +1845,22 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
               }
               if (!calls.length && t) {
                 ({ answer, datasets } = selectResultTables(t, resultTables));
-                emit({ type: "answer", text: answer });
+                streamedAnswer = wasStreamedText;
+                emit({ type: "answer", text: answer, streamed: wasStreamedText });
               }
             } else if (ty === "tool") {
               if (m.name === "write_todos") continue;
               const t = withoutTableRefs(textOf(m));
               const ok = toolOk(t, m.status);
-              track({ type: "tool_end", id: m.tool_call_id, tool: m.name, ok,
-                summary: summarizeStep(m.name, callArgs[m.tool_call_id], t, ok), preview: t.slice(0, 1000) });
+              const reused = reads.reused.delete(m.tool_call_id);
+              track({ type: "tool_end", id: m.tool_call_id, tool: m.name, ok, reused,
+                summary: (reused ? "复用本轮结果 · " : "") + summarizeStep(m.name, callArgs[m.tool_call_id], t, ok),
+                preview: t.slice(0, 1000) });
+              // 同一次模型回复中并行的 SQL 可能同时触顶。只计一次，让模型有机会基于已查到的数据回答。
+              if (m.name === "run_sql" && !ok && QUOTA_RE.test(t)) {
+                if (sqlQuotaSeen) continue;
+                sqlQuotaSeen = true;
+              }
               // 11.10 #04：同一步原样失败多次 → 引擎直接停，不再让模型空转
               const stop = !loopStop && !card && !askOther ? failGuard.note(m.name, callArgs[m.tool_call_id], ok, t) : null;
               if (stop) {
@@ -1567,6 +1883,7 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
       errorMsg = (e && e.message) || String(e);
       httpStatus = Number(e?.status) || 0;
       if (httpStatus === 504) errorMsg = MODEL_GATEWAY_TIMEOUT;
+      else if (e?.name === "TimeoutError") errorMsg = "浏览器等待模型响应超时，请在原会话发「继续」。";
       track({ type: "error", message: errorMsg, status: e && e.status });
     }
   }
@@ -1578,11 +1895,7 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
   // 会话标题：只在任务第一轮、正常结束时起；用一个不开流式、输出很短的模型实例
   let title = "";
   if (o.title && status === "OK" && answer) {
-    const titleModel = new ChatOpenAI({
-      model: runInfo.model || "lingxi", apiKey: "sap-session", temperature: 0.3, maxTokens: 40, maxRetries: 0,
-      timeout: 20000, streaming: false,
-      configuration: { baseURL: client.root, fetch: client.modelFetch(runInfo.runId), dangerouslyAllowBrowser: true }
-    });
+    const titleModel = makeAuxiliaryModel({ temperature: 0.3, maxTokens: 40, timeout: 20000 });
     title = await makeTitle(titleModel, o.question, answer, o.signal);
     if (title) emit({ type: "title", title });
   }
@@ -1607,10 +1920,8 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
 
   // 记忆超过上限：回答已经给出、会话已写回，再整理（要用户确认写入）
   if (folderBackend && status === "OK" && !inner.signal.aborted) {
-    const makeModel = () => new ChatOpenAI({
-      model: runInfo.model || "lingxi", apiKey: "sap-session", temperature: 0, maxTokens: 8000, maxRetries: 0,
-      timeout: (runInfo.limits && runInfo.limits.modelTimeoutMs) || 240000, streaming: false,
-      configuration: { baseURL: client.root, fetch: client.modelFetch(runInfo.runId), dangerouslyAllowBrowser: true }
+    const makeModel = () => makeAuxiliaryModel({
+      temperature: 0, maxTokens: 8000, timeout: runInfo.limits?.modelTimeoutMs || DEFAULT_MODEL_TIMEOUT_MS
     });
     try { await compactMemoryAfterRun(folderBackend, makeModel, track, inner.signal); sharedFolder._memSkip = folderBackend._memSkip; }
     catch (e) { emit({ type: "warn", message: "整理记忆失败：" + ((e && e.message) || e) }); }
@@ -1619,7 +1930,7 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
   emit({ type: "phase", phase: "done", status });
   if (status !== "OK") throw Object.assign(new Error(errorMsg || status), { status, httpStatus, trace, runId: runInfo.runId, partial });
   return {
-    answer, runId: runInfo.runId, trace, card, datasets, title,
+    answer, streamed: streamedAnswer, runId: runInfo.runId, trace, card, datasets, title,
     skills: [...skillsUsed.values()],
     changes: changes.slice(), elapsedMs: Date.now() - started, folder: sharedFolder
   };

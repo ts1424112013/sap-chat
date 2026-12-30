@@ -102,6 +102,23 @@ CLASS zcl_ai_agent_http DEFINITION
              filters_json TYPE string,
              query_seq    TYPE i,
            END OF ty_export_req.
+    TYPES: BEGIN OF ty_direct_req,
+             model_id TYPE string,
+             think    TYPE string,
+           END OF ty_direct_req.
+    TYPES: BEGIN OF ty_chat_save_req,
+             session_id TYPE string,
+             model_id   TYPE string,
+             question   TYPE string,
+             answer     TYPE string,
+             elapsed_ms TYPE i,
+           END OF ty_chat_save_req.
+    TYPES: BEGIN OF ty_chat_send_req,
+             session_id TYPE string,
+             model_id   TYPE string,
+             question   TYPE string,
+             think      TYPE string,
+           END OF ty_chat_send_req.
 
     " 写 JSON 响应
     CLASS-METHODS reply
@@ -202,7 +219,9 @@ CLASS zcl_ai_agent_http IMPLEMENTATION.
                              COND string( WHEN ls_out-card IS NOT INITIAL THEN |"card":{ ls_out-card },| ) &&
                              COND string( WHEN ls_out-chat_context IS NOT INITIAL THEN |"chatContext":{ ls_out-chat_context },| ) &&
                              COND string( WHEN ls_out-last_result_filter IS NOT INITIAL THEN |"lastResultFilter":{ ls_out-last_result_filter },| ) &&
+                             COND string( WHEN ls_out-direct_llm IS NOT INITIAL THEN |"directLlm":{ ls_out-direct_llm },| ) &&
                              |"limits":\{"maxModelCalls":{ ls_out-max_model },"maxToolCalls":{ ls_out-max_tool },| &&
+                             |"modelTimeoutMs":{ ls_out-model_timeout_ms },| &&
                              |"contextTokens":{ ls_out-ctx_tokens },| &&
                              |"recursionLimit":{ ( ls_out-max_model + ls_out-max_tool ) * 2 + 10 }\}\}| ).
 
@@ -384,6 +403,65 @@ CLASS zcl_ai_agent_http IMPLEMENTATION.
               fail( io_server = server iv_code = lv_http iv_msg = lv_err ).
             ELSE.
               reply( io_server = server iv_code = 200 iv_json = lv_sjs ).
+            ENDIF.
+
+          " ---------------- 前端直连流式: 获取当前模型直连配置 ----------------
+          WHEN '/direct/model'.
+            DATA: ls_dreq TYPE ty_direct_req,
+                  lv_djs  TYPE string.
+            parse( EXPORTING iv_json = lv_body CHANGING cs_data = ls_dreq ).
+            zcl_ai_agent_service=>browser_direct_cfg(
+              EXPORTING iv_model_id = ls_dreq-model_id
+                        iv_think    = ls_dreq-think
+              IMPORTING ev_json     = lv_djs
+                        ev_error    = lv_err
+                        ev_http     = lv_http ).
+            IF lv_err IS NOT INITIAL.
+              fail( io_server = server iv_code = lv_http iv_msg = lv_err ).
+            ELSE.
+              reply( io_server = server iv_code = 200 iv_json = lv_djs ).
+            ENDIF.
+
+          " ---------------- 前端直连流式(对话模式): 问答落库 ----------------
+          WHEN '/chat/save'.
+            DATA ls_csave TYPE ty_chat_save_req.
+            parse( EXPORTING iv_json = lv_body CHANGING cs_data = ls_csave ).
+            zcl_ai_agent_service=>browser_chat_save(
+              EXPORTING iv_session_id = ls_csave-session_id
+                        iv_model_id   = ls_csave-model_id
+                        iv_question   = ls_csave-question
+                        iv_answer     = ls_csave-answer
+                        iv_ms         = ls_csave-elapsed_ms
+              IMPORTING ev_error      = lv_err
+                        ev_http       = lv_http ).
+            IF lv_err IS NOT INITIAL.
+              ROLLBACK WORK.
+              fail( io_server = server iv_code = lv_http iv_msg = lv_err ).
+            ELSE.
+              COMMIT WORK.
+              reply( io_server = server iv_code = 200 iv_json = '{"ok":true}' ).
+            ENDIF.
+
+          " ---------------- 对话模式多模态(图片)经 SAP 转发并落库 ----------------
+          WHEN '/chat/send'.
+            DATA: ls_csend TYPE ty_chat_send_req,
+                  lv_cjs   TYPE string.
+            parse( EXPORTING iv_json = lv_body CHANGING cs_data = ls_csend ).
+            zcl_ai_agent_service=>browser_chat_send(
+              EXPORTING iv_session_id = ls_csend-session_id
+                        iv_model_id   = ls_csend-model_id
+                        iv_question   = ls_csend-question
+                        iv_body       = lv_body
+                        iv_think      = ls_csend-think
+              IMPORTING ev_json       = lv_cjs
+                        ev_error      = lv_err
+                        ev_http       = lv_http ).
+            IF lv_err IS NOT INITIAL.
+              ROLLBACK WORK.
+              fail( io_server = server iv_code = lv_http iv_msg = lv_err ).
+            ELSE.
+              COMMIT WORK.
+              reply( io_server = server iv_code = 200 iv_json = lv_cjs ).
             ENDIF.
 
           WHEN OTHERS.

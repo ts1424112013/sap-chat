@@ -597,11 +597,46 @@ const countOf = (s, sub) => s.split(sub).length - 1;
   check('结构相同 → 默认追加', ComboData.suggestMode([dsA, dsA2]) === 'append');
   const ap = ComboData.append([dsA, dsA2], ['10月', '9月']);
   check('追加：加「来源」列，行数相加', ap.columns[0].label === '来源' && ap.rows.length === 4 && ap.rows[3][0] === '9月' && ap.rows[3][1] === '3000');
+  const aQty = { name: 'REQ', label: '数量' }, bQty = { name: 'AVL', label: '数量' };
+  const multiQty = ComboData.append([{ columns: [aQty,bQty], rows: [[5,7]] }, { columns: [bQty,aQty], rows: [[8,6]] }], ['A','B']);
+  check('同表标题相同的两列依字段名分别对齐，顺序颠倒也不会覆盖', multiQty.columns.length === 3 &&
+    multiQty.columns[2].label === '数量·AVL' && multiQty.rows[0].join() === 'A,5,7' && multiQty.rows[1].join() === 'B,6,8');
+  const renamed = ComboData.append([{ columns: [aQty], rows: [[5]] }, { columns: [{ name: 'REQ', label: '需求' }], rows: [[8]] }], ['A','B']);
+  check('不同标题共用同一个技术名也不会出现重复的行对象字段',
+    renamed.columns[2].name === 'REQ_2' && renamed.rows[0].join() === 'A,5,' && renamed.rows[1].join() === 'B,,8');
   const dsC = { name: 'ship', columns: [{ name: 'MODE', label: 'Ship Mode' }, { name: 'V', label: '2026-10' }], rows: [['D', '32592'], ['C', '3308']] };
   check('没有共同列 → 并排', ComboData.suggestMode([dsA, dsC]) === 'side');
   check('并排导出 CSV 含两张表名', /未交/.test(ComboData.sideCsv([dsA, dsC], ['未交', 'ship'])) && /ship/.test(ComboData.sideCsv([dsA, dsC], ['未交', 'ship'])));
   const jc = ComboData.join([dsA, dsB], ['未交', '库存'], [[], []], false);
   check('没选关联列的表不参与，并说明', jc.columns.length === 3 && /没选关联列/.test(jc.note));
+  const mat = { name: 'MATNR', label: '料号' }, wh = { name: 'WERKS', label: '工厂' };
+  const demand = { columns: [mat, wh], rows: [['0001', '1000'], ['1', '2000']] };
+  const stock = { columns: [mat, wh, { name: 'LABST', numeric: true }], rows: [['1', '1000', '42'], ['1', '2000', '']] };
+  const matOnly = [{ a: 0, b: 0 }], byPlant = matOnly.concat([{ a: 1, b: 1 }]);
+  const pair = (left, right, cols = matOnly, inner = false) => ComboData.join([left, right], ['需求', '库存'], [[], cols], inner);
+  check('纯数字料号、工厂可作关联列，按字段名优先匹配且同一列只用一次',
+    JSON.stringify(ComboData.suggestKeys(demand, stock)) === JSON.stringify(byPlant) &&
+    ComboData.suggestKeys(demand, { columns: [{ name: 'ALT', label: '料号' }, mat], rows: [['A','1']] })[0].b === 1);
+  const repeated = pair(demand, stock);
+  check('主表多行匹配同一笔库存时拒绝生成虚高合计', repeated.status === 'ERROR' && /合计会重复/.test(repeated.error) && !repeated.rows.length);
+  const plantJoin = pair(demand, stock, byPlant);
+  check('补齐工厂后正确匹配，空数值不当零，料号不参与求和', plantJoin.matched === 2 &&
+    plantJoin.rows[0][2] === 42 && plantJoin.rows[1][2] === '' && plantJoin.columns[0].numeric === false);
+  const blank = { ...demand, rows: [['', '1000'], ['0', '1000'], ['1', ' ']] };
+  const blankStock = { ...stock, rows: [[' ', '1000', '9'], ['000', '1000', '0'], ['1', '', '2']] };
+  const leftJoin = pair(blank, blankStock, byPlant);
+  check('复合关联任一列为空不匹配，零仍能匹配，内连接只保留有效的零', leftJoin.matched === 1 &&
+    leftJoin.rows[0][2] === '' && leftJoin.rows[1][2] === 0 && pair(blank, blankStock, byPlant, true).rows.length === 1);
+  check('复合关联值含分隔符时仍按独立字段匹配',
+    pair({ ...demand, rows: [['A\u0001B', 'C']] }, { ...stock, rows: [['A', 'B\u0001C', 5]] }, byPlant).matched === 0);
+  check('同一列不允许重复参与一组关联', /重复/.test(pair(demand, stock, matOnly.concat(matOnly)).error));
+  const currency = { columns: [mat, { name: 'WAERS' }, { name: 'AMT', numeric: true }], rows: [['1','CNY',5],['1','USD',7]] };
+  const oneDemand = { ...demand, rows: [demand.rows[0]] };
+  check('同一料号不同币种不自动相加', /币种/.test(pair(oneDemand, currency).error));
+  check('同一料号相同币种可汇总，保留高于三位的小数',
+    pair(oneDemand, { ...currency, rows: [['1','CNY',0.0001],['1','CNY',0.0002]] }).rows[0][3] === 0.0003);
+  check('第三张表过滤后才判断重复计入，排除的主表行不影响合计',
+    ComboData.join([demand, stock, { columns: [wh], rows: [['1000']] }], ['需求', '库存', '筛选'], [[], matOnly, [{ a: 1, b: 0 }]], true).rows.length === 1);
 
   // 20261031（二期方案 §7.1）：截断提示
   check('完整数据不提示', ComboData.truncInfo(dsA, 'REPORT_RESULT') === null && ComboData.truncNotes([dsA, dsB], ['未交', '库存'], [], 'join').length === 0);
@@ -661,6 +696,45 @@ const countOf = (s, sub) => s.split(sub).length - 1;
   check('演示后端：未开放模型分析的报表整体拒绝，并说明是哪一份', /第 2 份「采购」/.test(rej) && /未开放模型分析/.test(rej), rej);
   check('演示后端：聚焦本会话的组合结果才走组合回答', !!fakeSvc._mockComboFocused({ sessionId: 'S9', focusedArtifactId: cr.artifactId }) &&
     !fakeSvc._mockComboFocused({ sessionId: 'S1', focusedArtifactId: cr.artifactId }));
+
+  // V3.0 极简多报表：非度量识别 + SIDE 零明细行轻名片包 + Fiori 自动放行 + 工具条仅正式报表出按钮
+  console.log('\n━━ 组合分析 V3.0（非度量识别 / 轻名片包 / 正式报表按钮）');
+  check('ComboData.isNonMeasure：SAP 代码/编号/年度期间不当度量，真实数量金额仍是度量',
+    ComboData.isNonMeasure({ name: 'WERKS', label: '工厂' }) &&
+    ComboData.isNonMeasure({ name: 'MATNR', label: '物料' }) &&
+    ComboData.isNonMeasure({ name: 'GJAHR', label: '年度' }) &&
+    ComboData.isNonMeasure({ name: 'ZNO', label: '单据编号' }) &&
+    !ComboData.isNonMeasure({ name: 'MENGE', label: '库存数量' }) &&
+    !ComboData.isNonMeasure({ name: 'NETWR', label: '净值金额' }));
+  const fioriRuns3 = {
+    FA1: { def: { reportId: 'SO', analyzeEnabled: 'X' }, sessionId: 'S1', analyzed: '', ds: { columns: dsA.columns.map((c) => ({ name: c.name, label: c.label, numeric: c.name === 'Q' })), rows: dsA.rows.map((r) => ({ WERKS: r[0], MATNR: r[1], Q: Number(r[2]) })) } },
+    FA2: { def: { reportId: 'INV', analyzeEnabled: 'X' }, sessionId: 'S2', analyzed: '', ds: { columns: dsB.columns.map((c) => ({ name: c.name, label: c.label, numeric: c.name === 'S' })), rows: dsB.rows.map((r) => ({ W: r[0], M: r[1], S: Number(r[2]) })) } }
+  };
+  const fakeSvc3 = Object.assign({}, CM, {
+    _mockTime: () => '2026-12-27 21:30',
+    _fioriStats: () => ({ rowCount: 3, numeric: [{ name: 'Q', sum: 10 }] }),
+    _mockFioriState: () => ({ runs: fioriRuns3 })
+  });
+  const sideCr = fakeSvc3._mockComboCreate({
+    SessionId: 'S1',
+    SpecJson: JSON.stringify({ mode: 'SIDE', title: '多报表分析：未交 + 库存', sources: [{ artifactId: 'FA1', type: 'FIORI_RESULT', name: '未交' }, { artifactId: 'FA2', type: 'FIORI_RESULT', name: '库存' }] }),
+    ClientRequestId: 'SIDE-1'
+  });
+  const sideSum = JSON.parse(sideCr.summaryJson);
+  check('V3.0 SIDE 轻名片包：不写合并行（rowsJson=[]），summaryJson 带 perSource 概况且小表 sampleAll=true',
+    sideCr.mode === 'SIDE' && sideCr.rowsJson === '[]' && sideSum.rowsAll === 6 &&
+    Array.isArray(sideSum.perSource) && sideSum.perSource.length === 2 && sideSum.perSource[0].sampleAll === true &&
+    sideSum.perSource[0].sampleRows.length === dsA.rows.length, sideCr.summaryJson);
+  check('V3.0 SIDE：用户选中 Fiori 报表一起分析后，自动标 analyzed=X',
+    fioriRuns3.FA1.analyzed === 'X' && fioriRuns3.FA2.analyzed === 'X');
+  const sideAns = fakeSvc3._mockComboAnswer({ result: sideCr }, '对比这两份报表');
+  check('V3.0 SIDE 演示回答：按每份来源轻名片说明概览', /轻名片/.test(sideAns) && /未交/.test(sideAns) && /库存/.test(sideAns), sideAns);
+  const Fmt3 = load('zai/chat/utils/Formatter');
+  check('V3.0 工具条：只有传了 oComboOpt（正式报表）才有「+ 一起分析」/「已选 ✓」，Markdown/SQL 表不出现',
+    !/data-act="combo-add"/.test(Fmt3.dataToolsHtml(0, '', '查看全部')) &&
+    !/data-act="combo-add"/.test(Fmt3.markdownToHtml('| A | B |\n|---|---|\n| 1 | 2 |')) &&
+    /data-act="combo-add" data-art="ART1"[^>]*>\+ 一起分析/.test(Fmt3.dataToolsHtml(0, '', '', false, '', '', { art: 'ART1', picked: false })) &&
+    /dtComboOn" data-act="combo-add" data-art="ART1"[^>]*>已选 ✓/.test(Fmt3.dataToolsHtml(0, '', '', false, '', '', { art: 'ART1', picked: true })));
 
   // 20261101：按用户开放场景 + 报表授权（与 ZCL_AI_ACCESS 同口径）
   console.log('\n━━ 用户权限（UserAccess / 演示后端，20261101）');
@@ -933,7 +1007,7 @@ const countOf = (s, sub) => s.split(sub).length - 1;
   ChatService.setConfig({ mode: 'mock' });
 
   console.log('\n━━ 联合分析 #01 报表接力（20261105）');
-  check('结果卡工具条：传了来源短号才有「和结果 X 关联」，文字转义', /data-act="relay-join"[^>]*>和结果 0050569C 关联/.test(Fmt.dataToolsHtml(0, '', '', false, '0050569C')) &&
+  check('结果卡工具条：传了来源短号才有「和结果 X 一起分析」，文字转义', /data-act="relay-join"[^>]*>和结果 0050569C 一起分析/.test(Fmt.dataToolsHtml(0, '', '', false, '0050569C')) &&
     !/relay-join/.test(Fmt.dataToolsHtml(0, '', '', true)) && Fmt.dataToolsHtml(0, '', '', false, '<b>').indexOf('&lt;b&gt;') > 0);
   ['sap/m/VBox', 'sap/m/HBox', 'sap/m/Text', 'sap/m/Label', 'sap/m/Input', 'sap/m/DatePicker', 'sap/m/ToggleButton',
     'sap/ui/core/Icon', 'sap/m/ResponsivePopover', 'sap/m/TextArea'].forEach((k) => { if (!registry[k]) { registry[k] = function () {}; } });
@@ -1008,6 +1082,12 @@ const countOf = (s, sub) => s.split(sub).length - 1;
   const rDet = rtCtl._rtStart('u3', 'S1');
   rtCtl._rtFinish('u3', 'OK');
   check('确定性回答（无任何模型事件）仍计 0 次模型', rDet.model === 0);
+  const retryRun = rtCtl._rtStart('retry', 'S1');
+  rtCtl._rtEvent('retry', { type: 'model_retry', message: 'HTTP 504，自动重试一次' });
+  rtCtl._rtEvent('retry', { type: 'answer', text: '已完成' });
+  rtCtl._rtFinish('retry', 'OK');
+  check('模型超时后恢复，计入两次模型调用，重试提示不标红', retryRun.model === 2 && retryRun.tool === 0 &&
+    retryRun.items.some(x => x.k === 'note' && /自动重试/.test(x.text) && x.st !== 'ERROR'));
 
   const stepsService = load('zai/chat/service/BrowserAgentService');
   const originalSteps = stepsService.getSteps;
@@ -1080,6 +1160,59 @@ const countOf = (s, sub) => s.split(sub).length - 1;
   check('第二张报表参数卡：从同会话上一份报表结果唯一值或过程说明自动补齐工厂参数，且跨自动续接保留原指令',
     /_autoFillReportAsk/.test(ctlSrc) && /_matchReportParam/.test(ctlSrc) &&
     /用户的原指令是：「/.test(ctlSrc));
+
+  console.log('\n━━ 20261229 图片粘贴 / 前端直连流式 / 极简过程时间线');
+  const DirectLlmService = load('zai/chat/service/DirectLlmService');
+  const DirectMediaPanel = load('zai/chat/controller/mixin/DirectMediaPanel');
+  const dlCfg = DirectLlmService.resolveConfig({
+    prefs: { enabled: true, endpointUrl: '', apiKey: 'sk-local', authType: '', apiModel: '' },
+    modelMeta: { ModelId: 'QWEN_VL', EndpointUrl: 'https://llm.corp/v1/chat/completions', ApiModel: 'qwen3-vl', ModelType: 'OPENAI', AuthType: 'BEARER', Temperature: '0.2', MaxTokens: '8192' },
+    thinkOn: true,
+    thinkMode: 'QW0'
+  });
+  check('DirectLlmService.resolveConfig：复用所选 SAP 模型地址与参数，并按本次开关同步思考模式',
+    dlCfg.enabled === true && dlCfg.endpointUrl === 'https://llm.corp/v1/chat/completions' &&
+    dlCfg.apiModel === 'qwen3-vl' && dlCfg.apiKey === 'sk-local' && dlCfg.authType === 'BEARER' &&
+    dlCfg.maxTokens === 8192 && dlCfg.thinkMode === 'QW1');
+
+  let mockThink = '', mockText = '';
+  const mockStreamRes = await DirectLlmService.streamChat({
+    mock: true, question: '请看这张截图', thinkOn: true,
+    images: [{ dataUrl: 'data:image/png;base64,AAAA', name: 'shot.png' }],
+    onThinkDelta: d => { mockThink += d; },
+    onTextDelta: d => { mockText += d; }
+  });
+  check('DirectLlmService.streamChat：演示流式实时回调思考与正文，并识别附带图片',
+    mockStreamRes.streamed === true && /1 张图片/.test(mockText) && mockThink.length > 0 && mockStreamRes.answer === mockText);
+
+  const stripHtml = DirectMediaPanel._imgStripHtml([{ id: 'i1', name: 'err.png', dataUrl: 'data:image/png;base64,AAAA' }]);
+  const bubbleImgHtml = DirectMediaPanel._imgBubbleHtml([{ id: 'i1', name: 'err.png', dataUrl: 'data:image/png;base64,AAAA' }]);
+  check('DirectMediaPanel：图片预览条与用户气泡缩略图正确生成（复用 .mdImg 灯箱并带移除按钮）',
+    stripHtml.includes('data-img-rm="i1"') && stripHtml.includes('class="mdImg imgThumbPic"') &&
+    bubbleImgHtml.includes('class="userImgGrid"') && bubbleImgHtml.includes('class="mdImg userAttachImg"'));
+
+  const collapsedPrefDefault = (() => {
+    const prev = fakeWindow.localStorage.getItem('lingxi-rt-collapse');
+    fakeWindow.localStorage.removeItem('lingxi-rt-collapse');
+    const v = RunTimeline._rtPrefCollapse();
+    if (prev !== null) { fakeWindow.localStorage.setItem('lingxi-rt-collapse', prev); }
+    return v;
+  })();
+  const compactRun = {
+    uid: 'c1', status: 'OK', collapsed: true, ms: 6400,
+    items: [
+      { k: 'think', text: '', ms: 1700 },
+      { k: 'tool', tool: 'resolve_material', label: '物料', arg: '1ADZF5-1ZA11 · ABZ1', sum: '匹配 1ADZF5-1ZA11', st: 'OK', ms: 300 },
+      { k: 'tool', tool: 'get_stock_snapshot', label: '库存', arg: '1ADZF5-1ZA11 · ABZ1 · S33F', sum: '1 个库位，非限制 240 EA', st: 'OK', ms: 400 }
+    ]
+  };
+  const compactCollapsedHtml = RunTimeline._rtHtml(compactRun);
+  const compactExpandedHtml = RunTimeline._rtHtml({ ...compactRun, collapsed: false });
+  check('RunTimeline 精简版：完成后默认收起为单行胶囊，展开呈单行步骤且不显示无正文空思考行',
+    collapsedPrefDefault === true &&
+    /已完成 2 步/.test(compactCollapsedHtml) && !compactCollapsedHtml.includes('rtBody') &&
+    compactExpandedHtml.includes('rtToolName') && compactExpandedHtml.includes('匹配 1ADZF5-1ZA11') &&
+    !compactExpandedHtml.includes('rtThinkHead'));
 
   console.log(`\n━━ 结果：${passed} 通过，${failed} 失败`);
   process.exit(failed ? 1 : 0);

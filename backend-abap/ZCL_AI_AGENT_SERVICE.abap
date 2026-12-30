@@ -375,6 +375,7 @@
 * V15.34 20261130: 两个 Agent 入口在报表路由和工具前共用 check_question_scope，拦下范围外问题。
 *   ★ 重贴后核对标记: analyze_agent / browser_start 都有 check_question_scope(，浏览器沿用 answer 直接收尾协议。
 * V15.36 20261203: SAP 问答范围由正式模型的系统提示约定。旧 check_question_scope 保留为空应答，兼容分批激活。
+* V15.37: 浏览器引擎优先读取当前组合，返回 SQL 剩余次数和模型等待时限。
 CLASS zcl_ai_agent_service DEFINITION
   PUBLIC
   FINAL
@@ -492,6 +493,7 @@ CLASS zcl_ai_agent_service DEFINITION
              system     TYPE string,   " 场景说明 + 领域卡 + 技能做法
              max_model  TYPE i,        " 本次运行模型调用上限
              max_tool   TYPE i,        " 本次运行工具调用上限
+             model_timeout_ms TYPE i,
              skills_json TYPE string,  " V15.19: 可让模型自己选用的技能 [{id,name,description,body}]
              export     TYPE abap_bool, " V15.19: X = 本会话有报表结果, 浏览器可以导出到文件夹
              ctx_tokens TYPE i,        " V15.21: 模型上下文上限(token, BRUN_CTX_TOKENS), 浏览器据此决定何时压缩对话
@@ -503,6 +505,7 @@ CLASS zcl_ai_agent_service DEFINITION
              skills_open  TYPE abap_bool, " V15.30: X = 管理员(IT), 技能内容不对他保密
              chat_context TYPE string,
              last_result_filter TYPE string,
+             direct_llm TYPE string,   " 前端直连流式模型配置(默认不含密钥; BRUN_DIRECT_KEY=X 才下发)
            END OF ty_brun_start.
 
     " 开始一次运行: 校验开通 / 开关 / 会话 / 场景 / 技能 / 模型, 建会话头, 返回可用工具
@@ -613,6 +616,35 @@ CLASS zcl_ai_agent_service DEFINITION
                 ev_error     TYPE string
                 ev_http      TYPE i.
 
+    " 前端直连流式: 获取指定模型的直连配置(密钥仅在 BRUN_DIRECT_KEY = X 时下发)
+    CLASS-METHODS browser_direct_cfg
+      IMPORTING iv_model_id TYPE string
+                iv_think    TYPE string OPTIONAL
+      EXPORTING ev_json     TYPE string
+                ev_error    TYPE string
+                ev_http     TYPE i.
+
+    " 前端直连流式(对话模式): 完成后把问答落库到 ZAI_CHAT_MSG / ZAI_CHAT_SESS
+    CLASS-METHODS browser_chat_save
+      IMPORTING iv_session_id TYPE string
+                iv_model_id   TYPE string
+                iv_question   TYPE string
+                iv_answer     TYPE string
+                iv_ms         TYPE i OPTIONAL
+      EXPORTING ev_error      TYPE string
+                ev_http       TYPE i.
+
+    " 对话模式多模态(图片)经 SAP 转发并落库
+    CLASS-METHODS browser_chat_send
+      IMPORTING iv_session_id TYPE string
+                iv_model_id   TYPE string
+                iv_question   TYPE string
+                iv_body       TYPE string
+                iv_think      TYPE string OPTIONAL
+      EXPORTING ev_json       TYPE string
+                ev_error      TYPE string
+                ev_http       TYPE i.
+
   PRIVATE SECTION.
 
     CLASS-METHODS brun_save_result_filter
@@ -674,6 +706,12 @@ CLASS zcl_ai_agent_service DEFINITION
     " V15.19: CSV 单元格(含逗号 / 引号 / 换行时加引号)
     CLASS-METHODS csv_cell
       IMPORTING iv        TYPE string
+      RETURNING VALUE(rv) TYPE string.
+
+    " 构造前端直连模型配置 JSON(密钥默认不下发, 仅 BRUN_DIRECT_KEY = X 时包含)
+    CLASS-METHODS brun_direct_llm
+      IMPORTING is_cfg    TYPE zai_model_cfg
+                iv_think  TYPE string OPTIONAL
       RETURNING VALUE(rv) TYPE string.
 
     " V15.24: 技能和问题的相关度(问题两字切片在技能名称 / 说明里命中几处; 名称 ×3)
@@ -1051,8 +1089,9 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    " ---- V15.10(组合分析二期): 聚焦结果是组合结果 → 不走意图路由 / 不加载工具,
-    "      组合上下文(统计 + 分组汇总 + 明细举例)直接进模型; 会话归属在 analysis_context 校验 ----
+    " ---- V15.10(组合分析二期) / V3.0(极简多报表轻名片包):
+    "      聚焦结果是组合结果 → 跳过意图路由，组合上下文(或各表轻名片)直接进模型;
+    "      同时设置 lv_art_id / lv_art_all，旧引擎同样开放 query_result(多报表包支持按白名单 result_id 查单表) ----
     IF iv_focus_artifact_id IS NOT INITIAL
        AND zcl_ai_combo_service=>is_combo( iv_focus_artifact_id ) = abap_true.
       zcl_ai_combo_service=>analysis_context(
@@ -1061,13 +1100,14 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
         IMPORTING ev_ctx         = lv_art_ctx
                   ev_task_id     = lv_art_task
                   ev_label       = lv_art_lbl
+                  ev_all         = lv_art_all
                   ev_error       = lv_art_err ).
       IF lv_art_ctx IS INITIAL.
         finish_det(
           EXPORTING iv_session_id = iv_session_id
                     iv_question   = iv_question
                     iv_answer     = |要分析的组合结果当前不可读取: { lv_art_err }。| &&
-                                    |可以回到右侧「组合分析」面板重新交给模型。|
+                                    |可以重新勾选要一起分析的报表后再发送。|
                     iv_model_id   = CONV string( ls_cfg-model_id )
                     iv_task_id    = ''
                     iv_module     = zcl_ai_combo_service=>gc_module
@@ -1077,6 +1117,7 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
           IMPORTING es_result     = es_result ).
         RETURN.
       ENDIF.
+      lv_art_id   = iv_focus_artifact_id.
       lv_art_mode = abap_true.
       lv_domain   = zcl_ai_domain_cards=>gc_dom_general.
       IF lv_task_on = abap_true AND lv_art_task IS NOT INITIAL.
@@ -2087,25 +2128,77 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
         CONTINUE.
       ENDIF.
 
-      " ---- V15.15: query_result —— 在本轮那份结果的全部存储行上筛选 / 分组 / 排序(只读) ----
-      " args 是嵌套对象, 不走下方扁平 kv 协议; 结果号用后端定位的 lv_art_id, 不信模型给的
+      " ---- V15.15 / V3.0: query_result —— 在本轮那份结果(或多报表轻组合包里的指定来源)的全部存储行上筛选 / 分组 / 排序(只读) ----
       IF ls_out-tool = zcl_ai_result_query=>gc_tool.
-        DATA: lv_rq_json  TYPE string,
-              lv_rq_label TYPE string,
-              lv_rq_det   TYPE string,
-              lv_rq_err   TYPE string,
-              lv_rq_t0    TYPE i,
-              lv_rq_t1    TYPE i,
-              ls_rq_ds    TYPE zcl_ai_data_analysis_service=>ty_dataset.
-        CLEAR: lv_rq_json, lv_rq_label, lv_rq_det, lv_rq_err, ls_rq_ds.
+        DATA: lv_rq_json   TYPE string,
+              lv_rq_label  TYPE string,
+              lv_rq_det    TYPE string,
+              lv_rq_err    TYPE string,
+              lv_rq_t0     TYPE i,
+              lv_rq_t1     TYPE i,
+              lv_rq_args   TYPE string,
+              lv_rq_target TYPE string,
+              ls_rq_ds     TYPE zcl_ai_data_analysis_service=>ty_dataset.
+        CLEAR: lv_rq_json, lv_rq_label, lv_rq_det, lv_rq_err, lv_rq_args, lv_rq_target, ls_rq_ds.
+        lv_rq_args   = zcl_ai_agent_guard=>extract_args_object( lv_content ).
+        lv_rq_target = lv_art_id.
+
+        " V3.0: 聚焦多报表轻组合包时，允许模型传白名单内的来源 result_id 分别全量查表
+        IF zcl_ai_combo_service=>is_bundle( lv_art_id ) = abap_true.
+          TYPES: BEGIN OF lty_rq_id,
+                   result_id TYPE string,
+                 END OF lty_rq_id.
+          DATA ls_rq_id TYPE lty_rq_id.
+          CLEAR ls_rq_id.
+          TRY.
+              /ui2/cl_json=>deserialize( EXPORTING json = COND #( WHEN lv_rq_args IS INITIAL THEN `{}` ELSE lv_rq_args )
+                                         CHANGING  data = ls_rq_id ).
+            CATCH cx_root.
+              CLEAR ls_rq_id.
+          ENDTRY.
+          DATA(lv_want_id) = to_upper( condense( ls_rq_id-result_id ) ).
+          IF lv_want_id IS NOT INITIAL
+             AND zcl_ai_combo_service=>bundle_source_ok( iv_session_id  = iv_session_id
+                                                         iv_artifact_id = lv_want_id
+                                                         iv_combo_art   = lv_art_id ) = abap_true.
+            lv_rq_target = lv_want_id.
+          ELSE.
+            DATA(lt_bs) = zcl_ai_combo_service=>bundle_sources( iv_session_id = iv_session_id
+                                                                iv_combo_art  = lv_art_id ).
+            DATA lt_bs_ids TYPE STANDARD TABLE OF string WITH DEFAULT KEY.
+            CLEAR lt_bs_ids.
+            LOOP AT lt_bs INTO DATA(ls_bs_i).
+              APPEND |{ ls_bs_i-artifact_id }({ ls_bs_i-name })| TO lt_bs_ids.
+            ENDLOOP.
+            lv_rq_err   = |多报表分析请通过 result_id 指定要查哪一份来源报表。可用: { concat_lines_of( table = lt_bs_ids sep = `, ` ) }|.
+            lv_rq_label = |结果查询失败: 未指定来源报表|.
+            lv_rq_json  = |\{"ok":false,"error":"{ json_text( lv_rq_err ) }"\}|.
+            APPEND VALUE #( phase  = 'EXECUTING'
+                            tool   = ls_out-tool
+                            label  = lv_rq_label
+                            status = 'ERROR' ) TO lt_trace.
+            CLEAR ls_msg.
+            ls_msg-role    = 'assistant'.
+            ls_msg-content = lv_content.
+            APPEND ls_msg TO lt_messages.
+            CLEAR ls_msg.
+            ls_msg-role    = 'user'.
+            ls_msg-content = zcl_ai_agent_guard=>wrap_tool_result(
+                               iv_tool = ls_out-tool
+                               iv_json = zcl_ai_agent_guard=>trim_result( iv_text = lv_rq_json ) ).
+            APPEND ls_msg TO lt_messages.
+            CONTINUE.
+          ENDIF.
+        ENDIF.
 
         zcl_ai_agent_progress=>sync(
           it_trace = lt_trace
           iv_note  = zcl_ai_agent_guard=>sanitize_summary( ls_out-summary ) ).
         GET RUN TIME FIELD lv_rq_t0.
         zcl_ai_result_query=>run(
-          EXPORTING iv_artifact_id = lv_art_id
-                    iv_args_json   = zcl_ai_agent_guard=>extract_args_object( lv_content )
+          EXPORTING iv_artifact_id = lv_rq_target
+                    iv_args_json   = lv_rq_args
+                    iv_session_id  = iv_session_id
           IMPORTING ev_json        = lv_rq_json
                     es_ds          = ls_rq_ds
                     ev_label       = lv_rq_label
@@ -3864,9 +3957,20 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
     SELECT SINGLE task_id, session_id FROM zai_artifact
       WHERE artifact_id = @iv_artifact_id AND owner = @sy-uname
       INTO ( @DATA(lv_task), @DATA(lv_sess) ).
-    IF sy-subrc <> 0 OR lv_sess <> iv_session_id.
+    IF sy-subrc <> 0.
       ev_error = '结果不存在或不属于当前会话'.
       RETURN.
+    ENDIF.
+    IF lv_sess <> iv_session_id.
+      DATA lv_bun_ori TYPE string.
+      IF zcl_ai_combo_service=>bundle_source_ok(
+           EXPORTING iv_session_id  = iv_session_id
+                     iv_artifact_id = iv_artifact_id
+           IMPORTING ev_origin_sess = lv_bun_ori ) = abap_false
+         OR lv_sess <> lv_bun_ori.
+        ev_error = '结果不存在或不属于当前会话'.
+        RETURN.
+      ENDIF.
     ENDIF.
 
     " V15.15(11.4 进度): 数据部分改由 ZCL_AI_RESULT_QUERY 在全部存储行上算 ——
@@ -4232,13 +4336,14 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
     DATA(lv_lk_ok)  = xsdbool( lv_res_on = abap_true AND zcl_ai_result_lookup=>allowed( iv_session_id ) = abap_true ).
     DATA(lv_rl_ok)  = xsdbool( lv_res_on = abap_true AND lv_rpt_on = abap_true AND zcl_ai_report_relay=>enabled( ) = abap_true ).
     DATA(lv_joint_on) = abap_false.
-    IF lv_art_n >= 2 AND zcl_ai_combo_service=>enabled( ) = abap_true
+    IF lv_art_n >= 1 AND zcl_ai_combo_service=>enabled( ) = abap_true
        AND zcl_ai_task_service=>task_enabled( ) = abap_true.
       SELECT COUNT(*) FROM zai_artifact
         WHERE session_id = @iv_session_id AND owner = @sy-uname AND status = 'AVAILABLE'
           AND artifact_type IN ( 'REPORT_RESULT', 'FIORI_RESULT' )
         INTO @DATA(lv_joint_n).
-      lv_joint_on = xsdbool( lv_joint_n >= 2 ).
+      DATA(lt_bun_chk) = zcl_ai_combo_service=>bundle_sources( iv_session_id = iv_session_id ).
+      lv_joint_on = xsdbool( lv_joint_n >= 2 OR lines( lt_bun_chk ) >= 2 ).
     ENDIF.
     DATA(lv_q_props) =
       `"filters":{"type":"array","items":{"type":"object"},"description":"[{column,op,value,values}]"},` &&
@@ -4273,17 +4378,21 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
     ENDIF.
     IF lv_joint_on = abap_true.
       brun_add_tool( EXPORTING iv_name = 'combine_report_results'
-                               iv_desc = `按关联字段组合本会话内 2 份或以上报表。先用 list_results 确认来源，再用 read_result 确认字段名。 ` &&
-                                         `sources 第一份是主报表，keys 和 sources 一一对应，第一项填 []，后续填 [{a:主报表字段,b:该报表字段}]。 ` &&
-                                         `关联键按报表输出精确匹配，可用多列，需在各自报表内唯一。默认保留主表未匹配行，inner=true 仅保留都匹配的行。 ` &&
-                                         `成功后返回新结果号，可用 read_result 或 query_result 继续分析。缺少来源时先打开相应报表参数卡。`
-                               iv_params = `{"type":"object","properties":{"mode":{"type":"string","enum":["JOIN"]},` &&
+                               iv_desc = `在 SAP 后端对 2 份或以上报表执行全量关联对账(JOIN)或纵向追加(APPEND)。` &&
+                                         `先用 list_results / read_result 确认来源 result_id 与字段名(支持当前会话结果及用户挂载的多报表来源)。` &&
+                                         `mode="JOIN" 时 sources[0] 为主表，keys 与 sources 逐项对应(首项 []，后续 [{a:主表字段,b:来源字段}])；` &&
+                                         `默认启用前导零与日期归一(norm_key)。多行明细对账/算缺口优先传 join_policy="agg_both"、join_type="full"(先各自按关联键汇总再全外连接，防重复计入且不漏仅单边存在的记录)；` &&
+                                         `明细查属性传 join_policy="keep_detail"、join_type="left"。成功后返回新结果号，再用 query_result 筛选/排序/取 Top N。`
+                               iv_params = `{"type":"object","properties":{"mode":{"type":"string","enum":["JOIN","APPEND"]},` &&
+                                           `"join_policy":{"type":"string","enum":["agg_both","keep_detail"]},` &&
+                                           `"join_type":{"type":"string","enum":["left","inner","full"]},` &&
+                                           `"strict_keys":{"type":"boolean"},` &&
                                            `"sources":{"type":"array","minItems":2,"items":{"type":"object",` &&
-                                           `"properties":{"artifactId":{"type":"string"}},"required":["artifactId"]}},` &&
+                                           `"properties":{"artifactId":{"type":"string"},"columns":{"type":"array","items":{"type":"string"}}},"required":["artifactId"]}},` &&
                                            `"keys":{"type":"array","minItems":2,"items":{"type":"array","items":{"type":"object",` &&
                                            `"properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"]}}},` &&
                                            `"inner":{"type":"boolean"},"title":{"type":"string"}},` &&
-                                           `"required":["mode","sources","keys"]}`
+                                           `"required":["mode","sources"]}`
                      CHANGING cv_json = lv_tools_json cv_csv = lv_tools_csv ).
     ENDIF.
     IF lv_lk_ok = abap_true.
@@ -4409,6 +4518,8 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
       lv_sys = |{ lv_sys }\n\n【SQL 约定】调用 run_sql 前, SQL 里的每张表都要先用 describe_table 确认字段; | &&
                |只读查询, 单次结果表最多取回 { lv_sql_max_rows } 行(完整明细可由 create_excel_file 的 dataset_ids 直接导出), | &&
                |仅回填前 { zcl_ai_sql_executor=>gc_llm_rows } 行给模型预览; 本次运行最多执行 { lv_sql_max_exec } 次 run_sql(子代理共用同一配额)。| &&
+               |多个料号、工厂或订单尽量合并为一次 IN 查询，需要统计时用 GROUP BY。禁止逐个编号循环查询。| &&
+               |sql_remaining 表示剩余执行次数，接近上限先完成关键查询，用完后基于已有结果说明发现和未核实项。| &&
                |回答里要说明总行数。Open SQL 不支持 FULL OUTER JOIN 和 FROM 子查询, 跨版本对比先用聚合核对两版键集合是否一致| &&
                |(一致用 LEFT OUTER JOIN, 不一致用 UNION 补差集或分表核对)。|.
     ENDIF.
@@ -4500,6 +4611,20 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
                COND string( WHEN lv_rl_ok = abap_true THEN `; 把结果里某列的值带进另一张报表的参数用 prefill_report(工厂/日期等其它已知参数用 params 一并预填)` ) &&
                COND string( WHEN lv_joint_on = abap_true THEN `; 跨报表按键分析用 combine_report_results，关联前核对字段、粒度、单位和时间口径` ) &&
                |。所有数字都要来自工具结果, 不要用举例行推算全量结论。|.
+      IF lv_fatype = zcl_ai_combo_service=>gc_art_type.
+        IF zcl_ai_combo_service=>is_bundle( iv_focus_artifact_id ) = abap_true.
+          lv_sys = |{ lv_sys }\n【当前多报表分析】用户已勾选多份报表组成轻组合包（完整 result_id 为 { iv_focus_artifact_id }）。| &&
+                   |请先用 read_result 读取该编号获取各份报表的轻名片（含每份的完整 result_id、列定义、后端统计与样例行），不要重新运行报表。| &&
+                   COND string( WHEN lv_rq_ok = abap_true THEN `单表筛选、分组汇总、排名优先用 query_result 传入对应来源的 result_id。` ) &&
+                   COND string( WHEN lv_joint_on = abap_true THEN `需跨大表逐物料/逐单据全量对账时，在后台调用 combine_report_results(mode="JOIN", join_policy="agg_both", join_type="full") 后再用 query_result 取前 N 名；字段或单位有歧义时先问用户确认。` ) &&
+                   |先核对各来源行数与截断覆盖范围，所有结论数字必须可复核。|.
+        ELSE.
+          lv_sys = |{ lv_sys }\n【当前组合】用户正在查看组合结果，完整 result_id 为 { iv_focus_artifact_id }。| &&
+                   |分析这份组合时直接用 read_result 读取该编号，无需重新运行报表、组合或查库。| &&
+                   COND string( WHEN lv_rq_ok = abap_true THEN `明细核对、排名、分组和计数优先用 query_result 查询该编号。` ) &&
+                   |先核对来源覆盖范围、匹配和汇总口径。读取失败先说明原因，不得改用其他来源猜测。|.
+        ENDIF.
+      ENDIF.
     ENDIF.
 
     " ---- 8b. V15.25 ADT 代码工具(浏览器直连 /sap/bc/adt, 只读; 对象级权限仍由 ADT 按 S_ADT_RES / S_DEVELOP 逐个检查) ----
@@ -4647,9 +4772,12 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
     es_start-system     = lv_sys.
     es_start-max_model  = read_cfg_int( iv_key = 'BRUN_MAX_MODEL' iv_default = 100 iv_min = 5 iv_max = 200 ).
     es_start-max_tool   = read_cfg_int( iv_key = 'BRUN_MAX_TOOL' iv_default = 60 iv_min = 5 iv_max = 300 ).
+    " SAP 转发的默认等待时限为 300 秒。浏览器为响应传输另留一分钟。
+    es_start-model_timeout_ms = ( nmax( val1 = 300 val2 = CONV i( ls_cfg-timeout_sec ) ) + 60 ) * 1000.
     es_start-export     = lv_res_on.
     es_start-adt        = lv_adt.
     es_start-ctx_tokens = read_cfg_int( iv_key = 'BRUN_CTX_TOKENS' iv_default = 256000 iv_min = 8000 iv_max = 2000000 ).
+    es_start-direct_llm = brun_direct_llm( is_cfg = ls_cfg iv_think = iv_think ).
 
     " ---- 9b. V15.20 Fiori 确定性回答: 参数卡建 FIORI 任务(同原 Agent), 浏览器直接显示, 不调模型 ----
     IF lv_scene = zcl_ai_intent_router=>gc_scene_fiori AND ls_fturn-kind <> zcl_ai_fiori_report_service=>gc_turn_analyze.
@@ -4824,7 +4952,8 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
     " V15.21: 请求体上限默认跟模型上下文走(约 4 字节 / token: 256K token ≈ 1000 KB), 配置 BRUN_MAX_BODY_KB 可改;
     " 超限时消息里带 maximum context length —— 浏览器引擎认得这句, 会先压缩对话再重试
     DATA(lv_ctx_tok) = read_cfg_int( iv_key = 'BRUN_CTX_TOKENS' iv_default = 256000 iv_min = 8000 iv_max = 2000000 ).
-    DATA(lv_max_kb) = read_cfg_int( iv_key = 'BRUN_MAX_BODY_KB' iv_default = nmin( val1 = lv_ctx_tok * 4 DIV 1024 val2 = 8000 )
+    DATA(lv_def_kb) = nmax( val1 = 4096 val2 = lv_ctx_tok * 4 DIV 1024 ).
+    DATA(lv_max_kb) = read_cfg_int( iv_key = 'BRUN_MAX_BODY_KB' iv_default = nmin( val1 = lv_def_kb val2 = 8000 )
                                     iv_min = 100 iv_max = 8000 ).
     IF strlen( iv_body ) > lv_max_kb * 1024.
       ev_code  = 413.
@@ -4965,14 +5094,13 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
         RETURN.
       ENDIF.
       DATA(ls_joint_preview) = VALUE zcl_ai_data_analysis_service=>ty_dataset(
-        name = ls_joint-label status = 'OK' source = |RESULT:{ ls_joint-artifact_id }|
+        name = ls_joint-label status = 'OK' source = |COMBO:{ ls_joint-artifact_id }|
         total_rows = ls_joint_data-total truncated = ls_joint_data-truncated elapsed_ms = ls_joint-elapsed_ms
         columns = VALUE #( FOR ls_jc IN ls_joint_data-columns
                            ( name = ls_jc-name label = ls_jc-label numeric = ls_jc-is_numeric ) )
         rows = VALUE #( FOR ls_jr IN ls_joint_data-rows ( ls_jr-cells ) ) ).
       ev_datasets = brun_ds_json( VALUE #( ( ls_joint_preview ) ) ).
-      ev_content = |已生成联合结果 { ls_joint-artifact_id }。\n| &&
-                   zcl_ai_agent_guard=>trim_result( iv_text = lv_joint_ctx iv_max = 16000 ).
+      ev_content = |已生成联合结果 { ls_joint-artifact_id }。\n| && lv_joint_ctx.
       RETURN.
     ENDIF.
 
@@ -5013,10 +5141,12 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
           lv_rj = brun_results( CONV string( ls_run-session_id ) ).
 
         WHEN 'read_result'.
+          lv_rcap = 16000.
           DATA: lv_c_task TYPE string,
                 lv_c_lbl  TYPE string,
                 lv_c_all  TYPE abap_bool.
           IF zcl_ai_combo_service=>is_combo( lv_rid ) = abap_true.
+            lv_rcap = 60000.  " 组合服务已按 COMBO_MODEL_CHARS 控制
             zcl_ai_combo_service=>analysis_context(
               EXPORTING iv_artifact_id = lv_rid iv_session_id = CONV string( ls_run-session_id )
                         iv_browser = abap_true
@@ -5033,28 +5163,15 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
           IF lv_rerr IS NOT INITIAL.
             lv_rj = |\{"ok":false,"error":"{ json_text( lv_rerr ) }"\}|.
           ENDIF.
-          lv_rcap = 16000.
-
         WHEN zcl_ai_result_query=>gc_tool OR zcl_ai_result_lookup=>gc_tool.
           DATA: ls_r_ds  TYPE zcl_ai_data_analysis_service=>ty_dataset,
                 lv_r_lbl TYPE string,
                 lv_r_det TYPE string.
-          IF lv_tool = zcl_ai_result_query=>gc_tool AND zcl_ai_combo_service=>is_combo( lv_rid ) = abap_true.
-            DATA ls_combo_data TYPE zcl_ai_odata_shaper=>ty_dataset.
-            DATA lv_combo_label TYPE string.
-            zcl_ai_combo_service=>analysis_context(
-              EXPORTING iv_artifact_id = lv_rid iv_session_id = CONV string( ls_run-session_id )
-                        iv_browser = abap_true
-              IMPORTING es_data = ls_combo_data ev_label = lv_combo_label ev_error = lv_rerr ).
-            IF lv_rerr IS INITIAL.
-              zcl_ai_result_query=>query_dataset(
-                EXPORTING is_ds = ls_combo_data iv_args_json = iv_args iv_res_text = lv_combo_label
-                          iv_source = |RESULT:{ lv_rid }| iv_label = lv_combo_label
-                IMPORTING ev_json = lv_rj es_ds = ls_r_ds ev_error = lv_rerr ).
-            ENDIF.
-          ELSEIF lv_tool = zcl_ai_result_query=>gc_tool.
+          IF lv_tool = zcl_ai_result_query=>gc_tool.
             zcl_ai_result_query=>run( EXPORTING iv_artifact_id = lv_rid
                                                 iv_args_json   = iv_args
+                                                iv_session_id  = CONV string( ls_run-session_id )
+                                                iv_browser     = abap_true
                                       IMPORTING ev_json        = lv_rj
                                                 es_ds          = ls_r_ds
                                                 ev_label       = lv_r_lbl
@@ -5351,8 +5468,9 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
 
       WHEN zcl_ai_tool_registry=>gc_tool_run_sql.
         DATA(lv_max_sql) = zcl_ai_sql_guard=>read_max_exec( ).
+        DATA(lv_sql_stop) = |\{"ok":false,"sql_remaining":0,"error":"已达本次运行的 SQL 执行次数上限({ lv_max_sql } 次)，请基于已有结果回答"\}|.
         IF ls_run-sql_execs >= lv_max_sql.
-          lv_json = '{"ok":false,"error":"已达本次运行的 SQL 执行次数上限, 请基于已有结果回答"}'.
+          lv_json = lv_sql_stop.
         ELSE.
           " 规范校验: SQL 里每张表都要在本次运行里 describe 过(同原 Agent); 预检拒绝不消耗执行次数
           DATA: lv_sql       TYPE string,
@@ -5379,8 +5497,12 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
             UPDATE zai_brun SET sql_execs = sql_execs + 1
               WHERE run_id = @ls_run-run_id AND sql_execs < @lv_max_sql.
             IF sy-dbcnt = 0.
-              lv_json = '{"ok":false,"error":"已达本次运行的 SQL 执行次数上限, 请基于已有结果回答"}'.
+              lv_json = lv_sql_stop.
             ELSE.
+              " 锁内取本次序号，避免并发查询各自从过期快照推算剩余次数。
+              SELECT SINGLE sql_execs FROM zai_brun WHERE run_id = @ls_run-run_id INTO @DATA(lv_used_sql).
+              COMMIT WORK.
+              lv_cap = 24000.
               DATA(ls_exec) = zcl_ai_sql_executor=>run_sql(
                                 iv_sql        = lv_sql
                                 iv_purpose    = zcl_ai_agent_guard=>kv_get( it_kv = lt_norm iv_name = 'purpose' )
@@ -5393,9 +5515,10 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
                 DELETE ls_feed-rows FROM zcl_ai_sql_executor=>gc_llm_rows + 1.
               ENDIF.
               lv_json = '{"ok":' && COND #( WHEN ls_exec-status = 'OK' THEN 'true' ELSE 'false' ) &&
+                        |,"sql_remaining":{ lv_max_sql - lv_used_sql }| &&
                         ',"dataset":' && zcl_ai_data_analysis_service=>build_datasets_json(
                                            it_datas     = VALUE #( ( ls_feed ) )
-                                           iv_max_chars = zcl_ai_agent_guard=>gc_max_result_chars - 200 ) && '}'.
+                                           iv_max_chars = lv_cap - 200 ) && '}'.
             ENDIF.
           ENDIF.
         ENDIF.
@@ -5922,6 +6045,7 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
           lv_rpt  TYPE string,
           lv_sess TYPE string.
     zcl_ai_result_query=>load_dataset( EXPORTING iv_artifact_id = lv_rid
+                                                 iv_session_id  = CONV string( ls_run-session_id )
                                        IMPORTING es_ds          = ls_ds
                                                  ev_label       = ev_label
                                                  ev_report_id   = lv_rpt
@@ -6061,6 +6185,22 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
         AND session_id  = @is_run-session_id
       INTO ( @DATA(lv_st), @DATA(lv_atype) ).
     IF sy-subrc <> 0.
+      " V3.0: 允许访问用户已在当前会话挂载的多报表组合包里的跨会话来源
+      DATA lv_ori_sess TYPE string.
+      IF zcl_ai_combo_service=>bundle_source_ok(
+           EXPORTING iv_session_id  = CONV string( is_run-session_id )
+                     iv_artifact_id = iv_result_id
+           IMPORTING ev_origin_sess = lv_ori_sess ) = abap_true.
+        DATA lv_ori_k TYPE zai_artifact-session_id.
+        lv_ori_k = lv_ori_sess.
+        SELECT SINGLE status, artifact_type FROM zai_artifact
+          WHERE artifact_id = @iv_result_id
+            AND owner       = @sy-uname
+            AND session_id  = @lv_ori_k
+          INTO ( @lv_st, @lv_atype ).
+      ENDIF.
+    ENDIF.
+    IF sy-subrc <> 0.
       rv_error = |结果 { iv_result_id } 不存在或不属于当前会话(先用 list_results 查本会话的结果)|.
       RETURN.
     ENDIF.
@@ -6093,7 +6233,11 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
       UP TO 20 ROWS.
     DATA lv_items TYPE string.
     DATA lv_tc TYPE string.
+    DATA lt_seen TYPE HASHED TABLE OF string WITH UNIQUE KEY table_line.
+    DATA lv_cnt TYPE i.
     LOOP AT lt_a INTO DATA(ls_a).
+      INSERT CONV string( ls_a-artifact_id ) INTO TABLE lt_seen.
+      lv_cnt = lv_cnt + 1.
       CLEAR lv_tc.
       IF ls_a-report_run_id IS NOT INITIAL.
         SELECT SINGLE tcode FROM zai_rpt_run
@@ -6119,7 +6263,20 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
                  |"report":"{ json_text( lv_tc ) }","type":"{ ls_a-artifact_type }",| &&
                  |"rows":{ ls_a-row_count },"created_at":"{ ls_a-created_at }"{ lv_gate }\}|.
     ENDLOOP.
-    rv = |\{"ok":true,"count":{ lines( lt_a ) },"results":[{ lv_items }]\}|.
+    " V3.0: 附带本会话多报表组合包带入的跨会话来源(标记 from_bundle:true)
+    DATA(lt_bsrc) = zcl_ai_combo_service=>bundle_sources( iv_session_id = iv_session_id ).
+    LOOP AT lt_bsrc INTO DATA(ls_bs).
+      INSERT ls_bs-artifact_id INTO TABLE lt_seen.
+      IF sy-subrc <> 0.
+        CONTINUE.
+      ENDIF.
+      lv_cnt = lv_cnt + 1.
+      lv_items = |{ lv_items }{ COND string( WHEN lv_items IS NOT INITIAL THEN `,` ) }| &&
+                 |\{"id":"{ ls_bs-artifact_id }","label":"{ json_text( ls_bs-name ) }",| &&
+                 |"report":"{ json_text( ls_bs-report_id ) }","type":"{ ls_bs-type }",| &&
+                 |"rows":{ ls_bs-total },"from_bundle":true\}|.
+    ENDLOOP.
+    rv = |\{"ok":true,"count":{ lv_cnt },"results":[{ lv_items }]\}|.
 
   ENDMETHOD.
 
@@ -6223,6 +6380,267 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
       REPLACE ALL OCCURRENCES OF `"` IN rv WITH `""`.
       rv = |"{ rv }"|.
     ENDIF.
+
+  ENDMETHOD.
+
+
+  METHOD brun_direct_llm.
+
+    CLEAR rv.
+    IF is_cfg-model_id IS INITIAL.
+      RETURN.
+    ENDIF.
+    DATA lv_temp TYPE string.
+    lv_temp = condense( CONV string( is_cfg-temperature ) ).
+    IF lv_temp IS INITIAL.
+      lv_temp = '0.3'.
+    ENDIF.
+    DATA(lv_max) = is_cfg-max_tokens.
+    IF lv_max <= 0.
+      lv_max = 4096.
+    ENDIF.
+    DATA(lv_think) = zcl_ai_llm_client=>think_mode( is_cfg-model_id ).
+    IF lv_think IS NOT INITIAL AND ( iv_think = 'X' OR iv_think = 'N' ).
+      lv_think = substring( val = lv_think len = 2 )
+        && COND string( WHEN iv_think = 'X' THEN `1` ELSE `0` ).
+    ENDIF.
+    DATA lv_key_part TYPE string.
+    IF brun_cfg( 'BRUN_DIRECT_KEY' ) = 'X' AND is_cfg-api_key IS NOT INITIAL.
+      lv_key_part = |,"apiKey":"{ json_text( CONV string( is_cfg-api_key ) ) }"|.
+    ENDIF.
+    rv = |\{"modelId":"{ json_text( CONV string( is_cfg-model_id ) ) }",| &&
+         |"endpointUrl":"{ json_text( CONV string( is_cfg-endpoint_url ) ) }",| &&
+         |"apiModel":"{ json_text( CONV string( is_cfg-api_model ) ) }",| &&
+         |"modelType":"{ json_text( CONV string( is_cfg-model_type ) ) }",| &&
+         |"authType":"{ json_text( CONV string( is_cfg-auth_type ) ) }",| &&
+         |"temperature":{ lv_temp },"maxTokens":{ lv_max },| &&
+         |"thinkMode":"{ json_text( lv_think ) }"{ lv_key_part }\}|.
+
+  ENDMETHOD.
+
+
+  METHOD browser_direct_cfg.
+
+    CLEAR: ev_json, ev_error.
+    ev_http = 200.
+
+    SELECT SINGLE userid FROM zai_chat_user
+      WHERE userid = @sy-uname AND active = 'X'
+      INTO @DATA(lv_u).
+    IF sy-subrc <> 0.
+      ev_http  = 403.
+      ev_error = '你还没有被赋予此功能的使用权限，请联系管理员'.
+      RETURN.
+    ENDIF.
+
+    DATA ls_cfg TYPE zai_model_cfg.
+    DATA(lv_mid) = to_upper( condense( iv_model_id ) ).
+    IF lv_mid IS NOT INITIAL.
+      SELECT SINGLE * FROM zai_model_cfg
+        WHERE model_id = @lv_mid AND is_active = 'X'
+        INTO @ls_cfg.
+    ELSE.
+      SELECT * FROM zai_model_cfg
+        WHERE is_active = 'X'
+        ORDER BY model_id
+        INTO @ls_cfg
+        UP TO 1 ROWS.
+      ENDSELECT.
+    ENDIF.
+    IF ls_cfg-model_id IS INITIAL.
+      ev_http  = 404.
+      ev_error = |模型 { lv_mid } 不存在或未启用|.
+      RETURN.
+    ENDIF.
+
+    DATA(lv_direct) = brun_direct_llm( is_cfg = ls_cfg iv_think = iv_think ).
+    ev_json = |\{"ok":true,"modelId":"{ json_text( CONV string( ls_cfg-model_id ) ) }",| &&
+              |"directLlm":{ lv_direct }\}|.
+
+  ENDMETHOD.
+
+
+  METHOD browser_chat_save.
+
+    CLEAR ev_error.
+    ev_http = 200.
+
+    SELECT SINGLE userid FROM zai_chat_user
+      WHERE userid = @sy-uname AND active = 'X'
+      INTO @DATA(lv_u).
+    IF sy-subrc <> 0.
+      ev_http  = 403.
+      ev_error = '你还没有被赋予此功能的使用权限，请联系管理员'.
+      RETURN.
+    ENDIF.
+
+    IF iv_session_id IS INITIAL OR strlen( iv_session_id ) > 32.
+      ev_http  = 400.
+      ev_error = '会话 ID 为空或过长'.
+      RETURN.
+    ENDIF.
+    IF iv_question IS INITIAL AND iv_answer IS INITIAL.
+      ev_http  = 400.
+      ev_error = '保存内容为空'.
+      RETURN.
+    ENDIF.
+
+    SELECT SINGLE created_by, session_mode FROM zai_chat_sess
+      WHERE session_id = @iv_session_id
+      INTO ( @DATA(lv_owner), @DATA(lv_smode) ).
+    IF sy-subrc = 0.
+      IF lv_owner <> sy-uname.
+        ev_http  = 403.
+        ev_error = '该会话不属于当前用户'.
+        RETURN.
+      ENDIF.
+      IF lv_smode = 'AGENT'.
+        ev_http  = 400.
+        ev_error = '该会话为 Agent 会话，不能写入普通对话'.
+        RETURN.
+      ENDIF.
+    ELSE.
+      DATA(lv_title) = iv_question.
+      IF strlen( lv_title ) > 60.
+        lv_title = lv_title(60) && '...'.
+      ENDIF.
+      INSERT zai_chat_sess FROM @(
+        VALUE #( mandt        = sy-mandt
+                 session_id   = iv_session_id
+                 title        = lv_title
+                 model_id     = iv_model_id
+                 msg_count    = 0
+                 session_mode = 'CHAT'
+                 status       = 'IDLE'
+                 created_by   = sy-uname
+                 created_at   = |{ sy-datum }{ sy-uzeit }|
+                 changed_at   = |{ sy-datum }{ sy-uzeit }| ) ).
+    ENDIF.
+
+    DATA lv_seq TYPE zai_chat_msg-msg_seq.
+    save_chat( EXPORTING iv_session_id = iv_session_id
+                         iv_question   = iv_question
+                         iv_answer     = iv_answer
+                         iv_model_id   = iv_model_id
+                         iv_status     = 'OK'
+                         iv_ms         = iv_ms
+               IMPORTING ev_msg_seq    = lv_seq ).
+    IF lv_seq IS INITIAL.
+      ev_http  = 500.
+      ev_error = '对话消息写入失败'.
+    ENDIF.
+
+  ENDMETHOD.
+
+
+  METHOD browser_chat_send.
+
+    CLEAR: ev_json, ev_error.
+    ev_http = 200.
+
+    SELECT SINGLE userid FROM zai_chat_user
+      WHERE userid = @sy-uname AND active = 'X'
+      INTO @DATA(lv_u).
+    IF sy-subrc <> 0.
+      ev_http  = 403.
+      ev_error = '你还没有被赋予此功能的使用权限，请联系管理员'.
+      RETURN.
+    ENDIF.
+    IF iv_session_id IS INITIAL OR strlen( iv_session_id ) > 32.
+      ev_http  = 400.
+      ev_error = '会话 ID 为空或过长'.
+      RETURN.
+    ENDIF.
+    IF strlen( iv_body ) > 8000 * 1024.
+      ev_http  = 413.
+      ev_error = '图片或消息内容过大(上限 8 MB)，请减少图片数量后重试'.
+      RETURN.
+    ENDIF.
+
+    DATA ls_cfg TYPE zai_model_cfg.
+    DATA(lv_mid) = to_upper( condense( iv_model_id ) ).
+    SELECT SINGLE * FROM zai_model_cfg
+      WHERE model_id = @lv_mid AND is_active = 'X'
+      INTO @ls_cfg.
+    IF sy-subrc <> 0.
+      ev_http  = 400.
+      ev_error = |模型 { lv_mid } 不存在或未启用|.
+      RETURN.
+    ENDIF.
+
+    DATA: lv_code    TYPE i,
+          lv_resp    TYPE string,
+          lv_err     TYPE string,
+          lv_elapsed TYPE i.
+    zcl_ai_llm_client=>forward_openai(
+      EXPORTING is_cfg     = ls_cfg
+                iv_body    = iv_body
+                iv_think   = iv_think
+      IMPORTING ev_code    = lv_code
+                ev_resp    = lv_resp
+                ev_error   = lv_err
+                ev_elapsed = lv_elapsed ).
+    IF lv_err IS NOT INITIAL OR lv_code <> 200.
+      ev_http  = COND #( WHEN lv_code >= 400 THEN lv_code ELSE 502 ).
+      ev_error = COND #( WHEN lv_err IS NOT INITIAL THEN lv_err ELSE |HTTP { lv_code }| ).
+      RETURN.
+    ENDIF.
+
+    TYPES: BEGIN OF lty_msg,
+             content TYPE string,
+           END OF lty_msg,
+           BEGIN OF lty_ch,
+             message TYPE lty_msg,
+           END OF lty_ch,
+           BEGIN OF lty_resp,
+             choices TYPE STANDARD TABLE OF lty_ch WITH DEFAULT KEY,
+           END OF lty_resp.
+    DATA ls_r TYPE lty_resp.
+    TRY.
+        /ui2/cl_json=>deserialize( EXPORTING json = lv_resp CHANGING data = ls_r ).
+      CATCH cx_root.
+        CLEAR ls_r.
+    ENDTRY.
+    DATA lv_ans TYPE string.
+    READ TABLE ls_r-choices INTO DATA(ls_c) INDEX 1.
+    IF sy-subrc = 0.
+      lv_ans = ls_c-message-content.
+    ENDIF.
+    DATA(lv_rsn) = zcl_ai_llm_client=>parse_reasoning( lv_resp ).
+    DATA lv_tag_rsn TYPE string.
+    zcl_ai_llm_client=>split_think(
+      EXPORTING iv_loose   = abap_true
+      IMPORTING ev_think   = lv_tag_rsn
+      CHANGING  cv_content = lv_ans ).
+    IF lv_tag_rsn IS NOT INITIAL.
+      lv_rsn = COND #( WHEN lv_rsn IS INITIAL THEN lv_tag_rsn
+                       ELSE lv_rsn && cl_abap_char_utilities=>newline && lv_tag_rsn ).
+    ENDIF.
+    IF lv_ans IS INITIAL.
+      ev_http  = 502.
+      ev_error = '模型返回了空内容，请检查该模型是否支持图片识别'.
+      RETURN.
+    ENDIF.
+
+    DATA: lv_save_err  TYPE string,
+          lv_save_http TYPE i.
+    browser_chat_save( EXPORTING iv_session_id = iv_session_id
+                                 iv_model_id   = CONV string( ls_cfg-model_id )
+                                 iv_question   = iv_question
+                                 iv_answer     = lv_ans
+                                 iv_ms         = lv_elapsed
+                       IMPORTING ev_error      = lv_save_err
+                                 ev_http       = lv_save_http ).
+    IF lv_save_err IS NOT INITIAL.
+      ev_http  = lv_save_http.
+      ev_error = lv_save_err.
+      RETURN.
+    ENDIF.
+
+    ev_json = |\{"ok":true,"answer":"{ json_text( lv_ans ) }",| &&
+              |"reasoning":"{ json_text( lv_rsn ) }",| &&
+              |"elapsedMs":{ lv_elapsed },| &&
+              |"modelId":"{ json_text( CONV string( ls_cfg-model_id ) ) }"\}|.
 
   ENDMETHOD.
 

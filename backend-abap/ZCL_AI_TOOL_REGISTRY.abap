@@ -172,12 +172,13 @@ CLASS zcl_ai_tool_registry IMPLEMENTATION.
 
     " ---- 2) get_stock_snapshot: 当前库存快照(MARD) ----
     CLEAR lt_p.
-    APPEND VALUE #( name = 'plant'    ptype = gc_pt_plant    required = abap_true ) TO lt_p.
-    APPEND VALUE #( name = 'material' ptype = gc_pt_material required = abap_true ) TO lt_p.
+    APPEND VALUE #( name = 'plant'    ptype = gc_pt_plant    required = abap_true  ) TO lt_p.
+    APPEND VALUE #( name = 'material' ptype = gc_pt_material required = abap_true  ) TO lt_p.
+    APPEND VALUE #( name = 'lgort'    ptype = gc_pt_text     required = abap_false ) TO lt_p.
     APPEND VALUE #(
       tool_id     = 'get_stock_snapshot'
       description = '返回指定工厂、料号的当前库位库存与库存类型汇总(非限制/质检/冻结/退货/在转), '
-                    && '含批次管理标志。库存为查询时点快照, 无时间维度。'
+                    && '支持可选 lgort(仓码/库存地点)精确筛选, 含批次管理标志。库存为查询时点快照, 无时间维度。'
       params      = lt_p
       read_only   = abap_true ) TO rt_tools.
 

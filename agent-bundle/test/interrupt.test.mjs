@@ -216,21 +216,130 @@ test("摘要请求失败仍可回答，并保留上次已保存的摘要", async
   assert.ok(requests[1].messages.some(m => m.content === messages.at(-1).content));
 });
 
-test("模型 504 保存可续跑进度，点击继续时带上原问题和防重复指令", async () => {
+test("读完源码后遇到 504，只重发当前模型请求，已有工具结果不丢也不重跑", async () => {
+  const requests = [], events = [], finishes = [];
+  let reads = 0;
+  const result = await run({
+    question: "分析程序", onEvent: event => events.push(event),
+    client: {
+      root: "https://sap.invalid",
+      startRun: async () => ({ runId: "R1", model: "mock", tools: [
+        { name: "read_program_source", parameters: { type: "object", properties: {} } }
+      ] }),
+      execTool: async () => {
+        reads++;
+        return { ok: true, content: "REPORT ZTEST." };
+      },
+      modelFetch: () => async (_url, init) => {
+        requests.push(init.body);
+        if (requests.length === 2) return new Response("timeout", { status: 504 });
+        const first = requests.length === 1;
+        const message = first ? { role: "assistant", content: "", tool_calls: [
+          { id: "read1", type: "function", function: { name: "read_program_source", arguments: "{}" } }
+        ] } : { role: "assistant", content: "分析完成" };
+        return Response.json({ choices: [{ index: 0, finish_reason: first ? "tool_calls" : "stop", message }] });
+      },
+      finishRun: async body => finishes.push(body)
+    }
+  });
+  assert.equal(result.answer, "分析完成");
+  assert.equal(reads, 1);
+  assert.equal(requests.length, 3);
+  assert.match(requests[1], /REPORT ZTEST/);
+  assert.equal(requests[1], requests[2]);
+  assert.equal(events.filter(e => e.type === "model_retry").length, 1);
+  assert.ok(!events.some(e => e.type === "error" || e.type === "recovery"));
+  assert.equal(finishes.length, 1);
+  assert.equal(finishes[0].status, "OK");
+  assert.ok(finishes[0].steps.some(s => s.k === "note" && /504/.test(s.text)));
+});
+
+function timeoutClient(limits, fetchModel) {
+  return {
+    root: "https://sap.invalid",
+    startRun: async () => ({ runId: "R", model: "mock", tools: [], limits }),
+    modelFetch: () => fetchModel,
+    finishRun: async () => {}
+  };
+}
+
+test("首次等待 300 秒才收到 504，重试仍有完整时限，最后一次按预算收尾", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const calls = [];
+  const client = timeoutClient({ maxModelCalls: 2 }, async (_url, init) => {
+    calls.push(init);
+    t.mock.timers.tick(300000);
+    if (init.signal.aborted) throw init.signal.reason;
+    if (calls.length === 1) return new Response("timeout", { status: 504 });
+    return Response.json({ choices: [{ index: 0, finish_reason: "stop",
+      message: { role: "assistant", content: "收尾完成" } }] });
+  });
+  const result = await run({ question: "查库存", client, onEvent: event => {
+    if (event.type === "model_retry") queueMicrotask(() => t.mock.timers.tick(1000));
+  } });
+  assert.equal(result.answer, "收尾完成");
+  assert.match(result.trace.find(e => e.type === "model_retry").message, /耗时 300 秒/);
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0].signal, calls[1].signal);
+  assert.equal(JSON.parse(calls[1].body).tool_choice, "none");
+});
+
+test("非 504 或模型次数已用完，不自动重试", async () => {
+  for (const status of [400, 403, 429, 502, 504]) {
+    let count = 0;
+    const client = timeoutClient({ maxModelCalls: status === 504 ? 1 : 5 }, async () => {
+      count++;
+      return Response.json({ error: { message: "failed" } }, { status });
+    });
+    await assert.rejects(run({ question: "查库存", client }), { status: "ERROR" });
+    assert.equal(count, 1);
+  }
+});
+
+test("浏览器自身超时保留进度，不误报网关 504", async () => {
+  let count = 0;
+  const client = timeoutClient({ modelTimeoutMs: 50 }, async (_url, init) => {
+    count++;
+    return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+  });
+  await assert.rejects(run({ question: "查库存", client }), {
+    status: "ERROR", httpStatus: 0, partial: /^（未完成：浏览器等待模型响应超时/
+  });
+  assert.equal(count, 1);
+});
+
+test("等待重试期间按停止，不再发模型请求", async () => {
+  const controller = new AbortController();
+  let count = 0;
+  const client = timeoutClient({}, async () => {
+    count++;
+    return new Response("timeout", { status: 504 });
+  });
+  await assert.rejects(run({
+    question: "查库存", client, signal: controller.signal,
+    onEvent: e => { if (e.type === "model_retry") controller.abort(); }
+  }), { status: "CANCELLED" });
+  assert.equal(count, 1);
+});
+
+test("模型连续两次 504 保存可续跑进度，点击继续时带上原问题和防重复指令", async () => {
   const question = "按工厂分析库存";
   let recovery;
+  let calls = 0;
   const client = {
     root: "https://sap.invalid",
     startRun: async () => ({ runId: "R504", model: "mock", tools: [] }),
     finishRun: async payload => { recovery = payload; },
-    modelFetch: () => async () => new Response(JSON.stringify({ error: { message: "Upstream timeout" } }), {
-      status: 504, headers: { "Content-Type": "application/json" }
-    })
+    modelFetch: () => async () => {
+      calls++;
+      return Response.json({ error: { message: "Upstream timeout" } }, { status: 504 });
+    }
   };
   await assert.rejects(run({ question, client }), {
     status: "ERROR", httpStatus: 504, partial: /^（未完成：HTTP 504\b/
   });
   assert.equal(recovery.status, "ERROR");
+  assert.equal(calls, 2);
   let messages;
   await run({ question: "继续", client: {
     ...client,

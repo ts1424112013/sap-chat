@@ -61,7 +61,7 @@ CLASS zcl_ai_sql_guard DEFINITION
                gc_max_tables    TYPE i VALUE 8,      " FROM/JOIN 表数上限
                gc_rows_default  TYPE i VALUE 5000,   " 单条默认行数
                gc_rows_hard_max TYPE i VALUE 50000,  " 行数硬上限
-               gc_exec_default  TYPE i VALUE 15.     " 单请求执行次数上限
+               gc_exec_default  TYPE i VALUE 30.     " 单次运行，显式 SQL_MAX_EXEC 优先
 
     CLASS-METHODS validate_sql
       IMPORTING iv_sql        TYPE string
@@ -616,12 +616,17 @@ CLASS zcl_ai_sql_guard IMPLEMENTATION.
     IF lv_val CN '0123456789 ' OR lv_val IS INITIAL.
       RETURN.
     ENDIF.
-    rv_n = CONV i( lv_val ).
+    TRY.
+        rv_n = CONV i( lv_val ).
+      CATCH cx_sy_conversion_error.
+        rv_n = gc_exec_default.
+        RETURN.
+    ENDTRY.
     IF rv_n < 1.
       rv_n = gc_exec_default.
     ENDIF.
-    IF rv_n > 30.
-      rv_n = 30.
+    IF rv_n > 60.
+      rv_n = 60.
     ENDIF.
 
   ENDMETHOD.

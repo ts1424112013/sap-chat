@@ -77,6 +77,49 @@
                                                         </HBox>
                                                         <Text text="任务在浏览器里运行：先列计划、一步步展示过程，能读写你选的文件夹；模型与 SAP 工具仍由 SAP 校验后执行。关掉就回到原引擎。" class="codeAclHint" wrapping="true"/>
                                                 </VBox>
+                                                <!-- 20261229：前端直连模型（SSE 实时流式） -->
+                                                <VBox class="codeAclCard directSetCard">
+                                                        <HBox alignItems="Center">
+                                                                <Title level="H5" text="前端直连模型（流式输出）" class="codeAclTitle"/>
+                                                                <ToolbarSpacer/>
+                                                                <Switch state="{chat>/direct/on}" change=".onToggleDirectLlm" tooltip="前端直连模型（流式输出）"/>
+                                                        </HBox>
+                                                        <Text text="开启后由浏览器直接向大模型发起流式（SSE）请求，响应逐字实时显示；工具执行与会话记录仍由 SAP 处理。留空时自动沿用当前选中模型的配置。" class="codeAclHint" wrapping="true"/>
+                                                        <VBox class="directCfgForm" visible="{= !!${chat>/direct/on} }">
+                                                                <VBox class="aplField">
+                                                                        <Label text="直连服务地址（可选，留空沿用所选模型地址）" class="aplLabel"/>
+                                                                        <Input value="{chat>/direct/endpointUrl}" width="100%"
+                                                                                placeholder="如 https://llm.corp/v1/chat/completions 或同源代理 /llm/v1/chat/completions"
+                                                                                class="aplInput aplMono"/>
+                                                                </VBox>
+                                                                <VBox class="aplField">
+                                                                        <Label text="鉴权方式（可选，留空沿用模型配置）" class="aplLabel"/>
+                                                                        <Select width="100%" selectedKey="{chat>/direct/authType}" class="setSel">
+                                                                                <items>
+                                                                                        <core:Item key="" text="沿用所选模型配置"/>
+                                                                                        <core:Item key="NONE" text="NONE（无鉴权）"/>
+                                                                                        <core:Item key="BEARER" text="BEARER（Authorization: Bearer）"/>
+                                                                                        <core:Item key="X_API_KEY" text="X_API_KEY（请求头 x-api-key）"/>
+                                                                                </items>
+                                                                        </Select>
+                                                                </VBox>
+                                                                <VBox class="aplField">
+                                                                        <Label text="API Key（可选，仅存本机浏览器）" class="aplLabel"/>
+                                                                        <Input value="{chat>/direct/apiKey}" type="Password" width="100%"
+                                                                                placeholder="无鉴权或后端已配置下发时可留空"
+                                                                                class="aplInput aplMono"/>
+                                                                </VBox>
+                                                                <VBox class="aplField">
+                                                                        <Label text="模型名称覆写（可选，留空沿用所选模型 API_MODEL）" class="aplLabel"/>
+                                                                        <Input value="{chat>/direct/apiModel}" width="100%"
+                                                                                placeholder="如 qwen3-vl / deepseek-chat"
+                                                                                class="aplInput aplMono"/>
+                                                                </VBox>
+                                                                <HBox justifyContent="End" class="sapUiTinyMarginTop">
+                                                                        <Button text="保存直连配置" type="Emphasized" press=".onSaveDirectLlm"/>
+                                                                </HBox>
+                                                        </VBox>
+                                                </VBox>
                                                 <!-- 登录账号卡：头像 + 账号 + 角色，右侧退出登录 -->
                                                 <HBox alignItems="Center" class="setAcct">
                                                         <Text text="{settings>/loginInitials}" class="apvAvatar"/>

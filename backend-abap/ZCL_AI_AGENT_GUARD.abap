@@ -422,6 +422,58 @@ CLASS zcl_ai_agent_guard IMPLEMENTATION.
       RETURN.
     ENDIF.
 
+    " 管理员或配置关闭工厂强校验(ZAI_CHAT_CFG INV_PLANT_AUTH = N)时放行
+    IF zcl_ai_access=>is_admin( ) = abap_true.
+      rv_ok = abap_true.
+      RETURN.
+    ENDIF.
+    SELECT SINGLE cfgvalue FROM zai_chat_cfg
+      WHERE cfgkey = 'INV_PLANT_AUTH'
+      INTO @DATA(lv_inv_auth).
+    IF sy-subrc = 0.
+      DATA(lv_inv_flag) = to_upper( CONV string( lv_inv_auth ) ).
+      CONDENSE lv_inv_flag NO-GAPS.
+      IF lv_inv_flag = 'N'.
+        rv_ok = abap_true.
+        RETURN.
+      ENDIF.
+    ENDIF.
+
+    " 1) 标准 SAP MM 工厂显示权限(物料主档/库存移动/库位/采购工厂)
+    AUTHORITY-CHECK OBJECT 'M_MATE_WRK'
+      ID 'WERKS' FIELD lv_werks
+      ID 'ACTVT' FIELD '03'.
+    IF sy-subrc = 0.
+      rv_ok = abap_true.
+      RETURN.
+    ENDIF.
+
+    AUTHORITY-CHECK OBJECT 'M_MSEG_WMB'
+      ID 'WERKS' FIELD lv_werks
+      ID 'ACTVT' FIELD '03'.
+    IF sy-subrc = 0.
+      rv_ok = abap_true.
+      RETURN.
+    ENDIF.
+
+    AUTHORITY-CHECK OBJECT 'M_MSEG_LGO'
+      ID 'WERKS' FIELD lv_werks
+      ID 'LGORT' DUMMY
+      ID 'ACTVT' FIELD '03'.
+    IF sy-subrc = 0.
+      rv_ok = abap_true.
+      RETURN.
+    ENDIF.
+
+    AUTHORITY-CHECK OBJECT 'M_BEST_WRK'
+      ID 'WERKS' FIELD lv_werks
+      ID 'ACTVT' FIELD '03'.
+    IF sy-subrc = 0.
+      rv_ok = abap_true.
+      RETURN.
+    ENDIF.
+
+    " 2) 兼容旧对象 W_WERKS_MAT
     AUTHORITY-CHECK OBJECT 'W_WERKS_MAT'
       ID 'WERKS' FIELD lv_werks
       ID 'ACTVT' FIELD '03'.
@@ -430,9 +482,30 @@ CLASS zcl_ai_agent_guard IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    AUTHORITY-CHECK OBJECT 'W_WERKS_MAT'
-      ID 'WERKS' FIELD '*'
-      ID 'ACTVT' FIELD '03'.
+    " 3) 具有 MARD / MARC 表级显示权限(与 run_sql / SE16 同口径)
+    DATA lv_vname TYPE dd02v-tabname VALUE 'MARD'.
+    CALL FUNCTION 'VIEW_AUTHORITY_CHECK'
+      EXPORTING
+        view_name                = lv_vname
+      EXCEPTIONS
+        no_authority             = 1
+        no_clientindep_authority = 2
+        table_not_found          = 3
+        OTHERS                   = 4.
+    IF sy-subrc = 0.
+      rv_ok = abap_true.
+      RETURN.
+    ENDIF.
+
+    lv_vname = 'MARC'.
+    CALL FUNCTION 'VIEW_AUTHORITY_CHECK'
+      EXPORTING
+        view_name                = lv_vname
+      EXCEPTIONS
+        no_authority             = 1
+        no_clientindep_authority = 2
+        table_not_found          = 3
+        OTHERS                   = 4.
     IF sy-subrc = 0.
       rv_ok = abap_true.
     ENDIF.

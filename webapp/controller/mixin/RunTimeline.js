@@ -37,20 +37,20 @@ sap.ui.define([
 		create_excel_file: "生成 Excel 中", create_word_file: "生成 Word 中"
 	};
 
-	/* 小图标（16×16，currentColor） */
+	/* 极简线性图标（14×14，currentColor） */
 	var P = function (d) {
-		return '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="' + d + '" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+		return '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="' + d + '" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 	};
 	var IC = {
-		ok: P("M3.5 8.4l3 3 6-6.4"),
-		err: P("M4.5 4.5l7 7M11.5 4.5l-7 7"),
-		stop: P("M5 5h6v6H5z"),
-		spin: '<svg class="rtSpin" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5a5.5 5.5 0 1 1-5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
-		plan: P("M6 4h7M6 8h7M6 12h7M2.8 4l.7.7 1.2-1.4M2.8 8l.7.7 1.2-1.4M2.8 12l.7.7 1.2-1.4"),
-		think: P("M8 2.5a4 4 0 0 0-2.3 7.3V11h4.6V9.8A4 4 0 0 0 8 2.5zM6.3 13.5h3.4"),
-		note: P("M3 4.5h10M3 8h10M3 11.5h6"),
-		skill: P("M8 2l1.6 3.6 3.9.4-2.9 2.6.8 3.8L8 10.5l-3.4 1.9.8-3.8L2.5 6l3.9-.4z"),
-		chev: '<svg class="rtChev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5l3.5 3.5 3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+		ok: P("M3.8 8.3l2.7 2.8 5.7-6"),
+		err: P("M4.8 4.8l6.4 6.4M11.2 4.8l-6.4 6.4"),
+		stop: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.8" y="4.8" width="6.4" height="6.4" rx="1.4" fill="currentColor"/></svg>',
+		spin: '<svg class="rtSpin" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.6a5.4 5.4 0 1 1-5.4 5.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+		plan: P("M5.5 4.5h7M5.5 8h7M5.5 11.5h7M3 4.5h.01M3 8h.01M3 11.5h.01"),
+		think: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.4c.5 2.4 1.8 3.7 4.2 4.2-2.4.5-3.7 1.8-4.2 4.2-.5-2.4-1.8-3.7-4.2-4.2 2.4-.5 3.7-1.8 4.2-4.2z" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>',
+		note: P("M3.5 5h9M3.5 8.5h9M3.5 12h5.5"),
+		skill: P("M8 2.2l1.5 3.4 3.7.4-2.8 2.5.8 3.6L8 10.2l-3.2 1.9.8-3.6-2.8-2.5 3.7-.4z"),
+		chev: '<svg class="rtChev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4.2L9.8 8 6 11.8" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 		hand: P("M5.5 8V3.8a1 1 0 0 1 2 0V7m0-3.6a1 1 0 0 1 2 0V7m0-2.6a1 1 0 0 1 2 0V9a4 4 0 0 1-4 4h-.6a3.5 3.5 0 0 1-2.8-1.4L2.6 9.5a1 1 0 0 1 1.5-1.3L5.5 9.6")
 	};
 
@@ -105,6 +105,11 @@ sap.ui.define([
 			case "run":
 				s.limits = e.limits || {};
 				break;
+			case "model_retry":
+				s.hasModel = true;
+				s.model++;
+				s.items.push({ k: "note", text: e.message });
+				break;
 			case "say":
 				// 说明和同一轮的工具调用是一次模型回应：这里先记一次，紧跟的工具不再重复计
 				s.items.push({ k: "say", text: e.text });
@@ -114,6 +119,7 @@ sap.ui.define([
 				break;
 			case "think":
 				s.hasModel = true;
+				s.liveThink = "";
 				s.items.push({ k: "think", text: e.text, ms: e.ms || 0, open: false });
 				break;
 			case "usage":
@@ -189,6 +195,7 @@ sap.ui.define([
 				if (/用户停止|abort/i.test(e.message || "")) {
 					return;   // 用户自己停的：工具行已标「已停止」，不再重复
 				}
+				if (e.status === 504) { s.model++; }
 				s.items.push({ k: "note", st: "ERROR", text: e.message || "运行出错" });
 				break;
 			default:
@@ -351,12 +358,30 @@ sap.ui.define([
 			return !!(s.folder && this._mWriteGrant && this._mWriteGrant[s.sid || ""] === s.folder);
 		},
 
+		/** 流式思考增量（前端直连流式开启时实时展示正在思考的内容） */
+		_rtThinkDelta: function (sUid, sDelta) {
+			var s = this._mRt && this._mRt[sUid];
+			if (!s || !sDelta) { return; }
+			s.hasModel = true;
+			s.liveThink = (s.liveThink || "") + sDelta;
+			s.verb = "思考中";
+			this._rtRenderSoon(sUid);
+		},
+
+		_rtThinkEnd: function (sUid) {
+			var s = this._mRt && this._mRt[sUid];
+			if (!s || !s.liveThink) { return; }
+			s.liveThink = "";
+			this._rtRenderSoon(sUid);
+		},
+
 		/** 运行结束（成功 / 出错 / 停止） */
 		_rtFinish: function (sUid, sStatus) {
 			var s = this._mRt && this._mRt[sUid];
 			if (!s) {
 				return;
 			}
+			s.liveThink = "";
 			s.status = sStatus === "OK" ? "OK" : (sStatus === "STOPPED" ? "STOPPED" : "ERROR");
 			this._rtCancelAsk(sUid);
 			if (s.status !== "OK" && this._mWriteGrant) { delete this._mWriteGrant[s.sid || ""]; }
@@ -414,32 +439,65 @@ sap.ui.define([
 			}
 		},
 
-		/** 整段过程 HTML。restore = 刷新后从精简记录画回来（没有返回全文、没有交互确认） */
+		/** 整段过程 HTML（精简克制版：完成后默认收起成一行轻提示，展开呈左侧细时间轨） */
 		_rtHtml: function (s) {
 			var bRun = s.status === "RUNNING";
-			var nSteps = s.items.filter(function (x) { return x.k === "tool"; }).length;
-			var h = '<div class="rt' + (bRun ? " rtRunning" : "") + (s.collapsed ? " rtCollapsed" : "") + '" data-rtuid="' + esc(s.uid) + '">';
-			if (!bRun) {
-				var aMeta = nSteps ? [nSteps + " 步"] : [];
-				if (s.ms) { aMeta.push(secs(s.ms)); }
-				if (s.status === "STOPPED") { aMeta.push("已停止"); }
-				if (s.status === "ERROR") { aMeta.push("出错"); }
-				h += '<div class="rtHead" data-rt="fold" role="button" tabindex="0">' + IC.plan + "<span>过程</span>" +
-					'<span class="rtSub">' + esc(aMeta.join(" · ")) + "</span>" + IC.chev + "</div>";
+			var aTools = s.items.filter(function (x) { return x.k === "tool"; });
+			var nSteps = aTools.length;
+			var nErr = aTools.filter(function (x) { return x.st === "ERROR"; }).length;
+			var nThink = s.items.filter(function (x) { return x.k === "think"; }).length;
+			var iThinkMs = s.items.reduce(function (acc, x) { return acc + (x.k === "think" ? (x.ms || 0) : 0); }, 0);
+			var bHasDetails = s.items.some(function (x) { return x.k !== "think" || !!x.text; }) || !!(s.plan && s.plan.length);
+			// 已完成但完全没有工具/说明/思考/报错/停止时，不画多余的过程条
+			if (!bRun && !s.items.length && !(s.plan && s.plan.length) && s.status === "OK") {
+				return "";
 			}
-			if (!s.collapsed || bRun) {
-				h += '<div class="rtBody">';
-				for (var i = 0; i < s.items.length;) {
-					if (!isRoutineFileStep(s.items[i])) {
-						h += this._rtItemHtml(s, s.items[i], i++);
+			var sStateCls = s.status === "STOPPED" ? " rtStateStop"
+				: (s.status === "ERROR" || nErr ? " rtStateErr" : " rtStateOk");
+			var h = '<div class="rt' + (bRun ? " rtRunning" : sStateCls) + (s.collapsed ? " rtCollapsed" : "") + '" data-rtuid="' + esc(s.uid) + '">';
+			if (!bRun) {
+				var sLead = nSteps
+					? (s.status === "OK" ? "已完成 " + nSteps + " 步" : nSteps + " 步")
+					: (nThink ? "已思考" : "处理过程");
+				var aMeta = [];
+				var iTotalMs = s.ms || iThinkMs;
+				if (iTotalMs) { aMeta.push(secs(iTotalMs)); }
+				if (s.status === "STOPPED") { aMeta.push("已停止"); }
+				else if (s.status === "ERROR") { aMeta.push("出错"); }
+				else if (nErr) { aMeta.push(nErr + " 项异常"); }
+				h += '<button type="button" class="rtHead"' + (bHasDetails ? ' data-rt="fold" aria-expanded="' + (!s.collapsed) + '"' : ' disabled') + '>' +
+					'<span class="rtDot" aria-hidden="true"></span>' +
+					'<span class="rtHeadTitle">' + esc(sLead) + "</span>" +
+					(aMeta.length ? '<span class="rtSub">' + esc(aMeta.join(" · ")) + "</span>" : "") +
+					(bHasDetails ? IC.chev : "") + "</button>";
+			}
+			var bShowBody = bRun || (!s.collapsed && bHasDetails);
+			if (bShowBody) {
+				var aVisibleItems = s.items;
+				var bHasNonThink = aVisibleItems.some(function (x) { return x.k !== "think"; });
+				var sBodyInner = "";
+				for (var i = 0; i < aVisibleItems.length;) {
+					var oCur = aVisibleItems[i];
+					// 恢复的历史记录里没有思考正文且已有工具步骤时，不单独画不可展开的「思考」空行
+					if (oCur.k === "think" && !oCur.text && bHasNonThink) {
+						i++;
+						continue;
+					}
+					if (!isRoutineFileStep(oCur)) {
+						sBodyInner += this._rtItemHtml(s, oCur, i++);
 						continue;
 					}
 					var end = i + 1;
-					while (end < s.items.length && isRoutineFileStep(s.items[end])) { end++; }
-					h += this._rtFileStepsHtml(s, i, end);
+					while (end < aVisibleItems.length && isRoutineFileStep(aVisibleItems[end])) { end++; }
+					sBodyInner += this._rtFileStepsHtml(s, i, end);
 					i = end;
 				}
-				h += "</div>";
+				if (bRun && s.liveThink) {
+					sBodyInner += '<div class="rtLiveThink"><div class="rtLiveThinkBody">' + esc(s.liveThink) + "</div></div>";
+				}
+				if (sBodyInner) {
+					h += '<div class="rtBody">' + sBodyInner + "</div>";
+				}
 			}
 			// 计划固定在最下面（紧挨状态行），过程再长也能看到进度
 			if (s.plan && s.plan.length && (!s.collapsed || bRun)) {
@@ -449,7 +507,7 @@ sap.ui.define([
 				h += s.ask
 					? '<div class="rtStatus rtWait">' + IC.hand + "<span>" + (s.ask.item.k === "q" ? "等你回答" : "等你确认") +
 						" · 点选或按 " + Array.apply(null, { length: s.ask.n || 3 }).map(function (v, k) { return k + 1; }).join(" / ") + "</span></div>"
-					: '<div class="rtStatus">' + IC.spin + '<span class="rtShim">' + esc(s.verb) + "…</span>" +
+					: '<div class="rtStatus"><span class="rtPulse" aria-hidden="true"></span><span class="rtShim">' + esc(s.verb) + "…</span>" +
 						'<span class="rtTimer" data-t0="' + s.t0 + '">' + Math.round((Date.now() - s.t0) / 1000) + " 秒</span>" +
 						'<span class="rtHint">Esc 停止</span></div>';
 			}
@@ -491,7 +549,8 @@ sap.ui.define([
 			case "say":
 				return '<div class="rtSay">' + esc(x.text) + "</div>";
 			case "think":
-				return '<div class="rtThink' + (x.open ? " rtOpen" : "") + '"><div class="rtThinkHead" data-rt="think" data-i="' + i + '" role="button" tabindex="0">' +
+				return '<div class="rtThink' + (x.open ? " rtOpen" : "") + '">' +
+					'<div class="rtThinkHead"' + (x.text ? ' data-rt="think" data-i="' + i + '" role="button" tabindex="0"' : "") + ">" +
 					IC.think + "<span>思考" + (x.ms ? " · " + esc(secs(x.ms)) : "") + "</span>" + (x.text ? IC.chev : "") + "</div>" +
 					(x.open && x.text ? '<div class="rtThinkBody">' + esc(x.text) + "</div>" : "") + "</div>";
 			case "skill":
@@ -515,16 +574,16 @@ sap.ui.define([
 		_rtToolHtml: function (x, i) {
 			var sIco = x.st === "RUNNING" ? IC.spin : x.st === "OK" ? IC.ok : x.st === "STOPPED" ? IC.stop : IC.err;
 			var bDet = !!(x.args || x.preview);
+			var sSum = x.sum || (x.st === "STOPPED" ? "已停止" : "");
+			// 无意义字数回退（「返回 65 字」）在已有参数时弱化不喧宾夺主；有业务摘要或报错则同行清晰展示
+			var bMutedByte = x.st === "OK" && /^返回\s+[\d,]+\s+字$/.test(sSum);
 			var h = '<div class="rtTool rtSt' + x.st + (x.open ? " rtOpen" : "") + '">' +
 				'<div class="rtToolRow"' + (bDet ? ' data-rt="tool" data-i="' + i + '" role="button" tabindex="0"' : "") + ">" +
-				'<span class="rtIco">' + sIco + "</span><b>" + esc(x.label || x.tool) + "</b>" +
-				'<span class="rtArg">' + esc(x.arg) + "</span>" +
+				'<span class="rtIco">' + sIco + "</span>" +
+				'<span class="rtToolName">' + esc(x.label || x.tool) + "</span>" +
+				(x.arg ? '<span class="rtArg">' + esc(x.arg) + "</span>" : "") +
+				(sSum ? '<span class="rtSum' + (bMutedByte ? " rtSumMuted" : "") + '">' + esc(sSum) + "</span>" : "") +
 				'<span class="rtMs">' + esc(x.ms ? secs(x.ms) || (x.ms + " ms") : "") + "</span>" + (bDet ? IC.chev : "") + "</div>";
-			if (x.sum) {
-				h += '<div class="rtSum">' + esc(x.sum) + "</div>";
-			} else if (x.st === "STOPPED") {
-				h += '<div class="rtSum">已停止</div>';
-			}
 			if (x.ds) {
 				h += this._rtDsHtml(x.ds, i);
 			}
@@ -788,16 +847,17 @@ sap.ui.define([
 			}, 1000);
 		},
 
-		/** 已完成的过程默认收起？（点过「过程」标题就记住，按本机） */
+		/** 已完成的过程默认收起（简洁一行）；用户点过展开 / 收起后按本机记住 */
 		_rtPrefCollapse: function (bSet) {
 			try {
 				if (bSet !== undefined) {
 					window.localStorage.setItem("lingxi-rt-collapse", bSet ? "1" : "0");
 					return bSet;
 				}
-				return window.localStorage.getItem("lingxi-rt-collapse") === "1";
+				var v = window.localStorage.getItem("lingxi-rt-collapse");
+				return v === null ? true : v === "1";
 			} catch (e) {
-				return false;
+				return true;
 			}
 		},
 

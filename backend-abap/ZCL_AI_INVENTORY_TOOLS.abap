@@ -106,7 +106,7 @@ CLASS zcl_ai_inventory_tools IMPLEMENTATION.
     IF lv_plant IS NOT INITIAL
        AND zcl_ai_agent_guard=>check_plant_auth( lv_plant ) <> abap_true.
       rs_step-status  = 'DENIED'.
-      rs_step-summary = |权限拒绝: 工厂 { lv_plant }(W_WERKS_MAT)|.
+      rs_step-summary = |权限拒绝: 工厂 { lv_plant }(M_MATE_WRK/M_MSEG_WMB/MARD)|.
       rs_step-result_json = |\{ "status": "DENIED", | &&
                             |"note": "你没有工厂 { lv_plant } 的查询权限, 请向用户说明无法查询该工厂" \}|.
       RETURN.
@@ -208,10 +208,13 @@ CLASS zcl_ai_inventory_tools IMPLEMENTATION.
 
     DATA(lv_plant) = zcl_ai_agent_guard=>kv_get( it_kv = it_args iv_name = 'plant' ).
     DATA(lv_matnr) = zcl_ai_agent_guard=>kv_get( it_kv = it_args iv_name = 'material' ).
+    DATA(lv_lgort) = zcl_ai_agent_guard=>kv_get( it_kv = it_args iv_name = 'lgort' ).
+    CONDENSE lv_lgort.
+    TRANSLATE lv_lgort TO UPPER CASE.
 
     IF zcl_ai_agent_guard=>check_plant_auth( lv_plant ) <> abap_true.
       rs_step-status  = 'DENIED'.
-      rs_step-summary = |权限拒绝: 工厂 { lv_plant }(W_WERKS_MAT)|.
+      rs_step-summary = |权限拒绝: 工厂 { lv_plant }(M_MATE_WRK/M_MSEG_WMB/MARD)|.
       rs_step-result_json = |\{ "status": "DENIED", | &&
                             |"note": "你没有工厂 { lv_plant } 的查询权限, 请向用户说明无法查询该工厂" \}|.
       RETURN.
@@ -242,25 +245,49 @@ CLASS zcl_ai_inventory_tools IMPLEMENTATION.
       INTO @DATA(lv_xchpf).
     ls_res-batch_managed = COND #( WHEN sy-subrc = 0 AND lv_xchpf = abap_true THEN 'X' ELSE '' ).
 
+    DATA: lv_location_total TYPE i,
+          lt_mard           TYPE STANDARD TABLE OF ty_loc WITH DEFAULT KEY.
+
     TRY.
-        SELECT SUM( labst ) AS labst,
-               SUM( insme ) AS insme,
-               SUM( einme ) AS einme,
-               SUM( speme ) AS speme,
-               SUM( retme ) AS retme,
-               SUM( umlme ) AS umlme
-          FROM mard
-          WHERE matnr = @lv_matnr AND werks = @lv_plant
-          INTO CORRESPONDING FIELDS OF @ls_tot.
-        SELECT COUNT( * ) FROM mard
-          WHERE matnr = @lv_matnr AND werks = @lv_plant
-          INTO @DATA(lv_location_total).
-        SELECT lgort, labst, insme, einme, speme, retme, umlme
-          FROM mard
-          WHERE matnr = @lv_matnr AND werks = @lv_plant
-          ORDER BY lgort
-          INTO TABLE @DATA(lt_mard)  " 修正: 内联声明不能与 INTO CORRESPONDING 连用
-          UP TO @gc_loc_max ROWS.
+        IF lv_lgort IS NOT INITIAL.
+          SELECT SUM( labst ) AS labst,
+                 SUM( insme ) AS insme,
+                 SUM( einme ) AS einme,
+                 SUM( speme ) AS speme,
+                 SUM( retme ) AS retme,
+                 SUM( umlme ) AS umlme
+            FROM mard
+            WHERE matnr = @lv_matnr AND werks = @lv_plant AND lgort = @lv_lgort
+            INTO CORRESPONDING FIELDS OF @ls_tot.
+          SELECT COUNT( * ) FROM mard
+            WHERE matnr = @lv_matnr AND werks = @lv_plant AND lgort = @lv_lgort
+            INTO @lv_location_total.
+          SELECT lgort, labst, insme, einme, speme, retme, umlme
+            FROM mard
+            WHERE matnr = @lv_matnr AND werks = @lv_plant AND lgort = @lv_lgort
+            ORDER BY lgort
+            INTO CORRESPONDING FIELDS OF TABLE @lt_mard
+            UP TO @gc_loc_max ROWS.
+        ELSE.
+          SELECT SUM( labst ) AS labst,
+                 SUM( insme ) AS insme,
+                 SUM( einme ) AS einme,
+                 SUM( speme ) AS speme,
+                 SUM( retme ) AS retme,
+                 SUM( umlme ) AS umlme
+            FROM mard
+            WHERE matnr = @lv_matnr AND werks = @lv_plant
+            INTO CORRESPONDING FIELDS OF @ls_tot.
+          SELECT COUNT( * ) FROM mard
+            WHERE matnr = @lv_matnr AND werks = @lv_plant
+            INTO @lv_location_total.
+          SELECT lgort, labst, insme, einme, speme, retme, umlme
+            FROM mard
+            WHERE matnr = @lv_matnr AND werks = @lv_plant
+            ORDER BY lgort
+            INTO CORRESPONDING FIELDS OF TABLE @lt_mard
+            UP TO @gc_loc_max ROWS.
+        ENDIF.
       CATCH cx_root INTO DATA(lx_root).
         rs_step-status  = 'ERROR'.
         rs_step-summary = |MARD 读取失败: { lx_root->get_text( ) }|.
@@ -328,7 +355,7 @@ CLASS zcl_ai_inventory_tools IMPLEMENTATION.
 
     IF zcl_ai_agent_guard=>check_plant_auth( lv_plant ) <> abap_true.
       rs_step-status  = 'DENIED'.
-      rs_step-summary = |权限拒绝: 工厂 { lv_plant }(W_WERKS_MAT)|.
+      rs_step-summary = |权限拒绝: 工厂 { lv_plant }(M_MATE_WRK/M_MSEG_WMB/MARD)|.
       rs_step-result_json = |\{ "status": "DENIED", | &&
                             |"note": "你没有工厂 { lv_plant } 的查询权限, 请向用户说明无法查询该工厂" \}|.
       RETURN.
@@ -424,7 +451,7 @@ CLASS zcl_ai_inventory_tools IMPLEMENTATION.
 
     IF zcl_ai_agent_guard=>check_plant_auth( lv_plant ) <> abap_true.
       rs_step-status  = 'DENIED'.
-      rs_step-summary = |权限拒绝: 工厂 { lv_plant }(W_WERKS_MAT)|.
+      rs_step-summary = |权限拒绝: 工厂 { lv_plant }(M_MATE_WRK/M_MSEG_WMB/MARD)|.
       rs_step-result_json = |\{ "status": "DENIED", | &&
                             |"note": "你没有工厂 { lv_plant } 的查询权限, 请向用户说明无法查询该工厂" \}|.
       RETURN.

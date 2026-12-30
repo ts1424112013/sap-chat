@@ -76,6 +76,8 @@ CLASS zcl_ai_result_query DEFINITION
       IMPORTING iv_artifact_id  TYPE string
                 iv_args_json    TYPE string
                 iv_need_analyze TYPE abap_bool DEFAULT abap_false
+                iv_session_id   TYPE string OPTIONAL
+                iv_browser      TYPE abap_bool DEFAULT abap_false
       EXPORTING ev_json         TYPE string
                 es_ds           TYPE zcl_ai_data_analysis_service=>ty_dataset
                 ev_label        TYPE string
@@ -92,6 +94,7 @@ CLASS zcl_ai_result_query DEFINITION
                 iv_source    TYPE string
                 iv_label     TYPE string
                 iv_extra     TYPE string OPTIONAL
+                it_non_add   TYPE zcl_ai_combo_service=>tt_str OPTIONAL
       EXPORTING ev_json      TYPE string
                 es_ds        TYPE zcl_ai_data_analysis_service=>ty_dataset
                 ev_label     TYPE string
@@ -102,6 +105,8 @@ CLASS zcl_ai_result_query DEFINITION
     CLASS-METHODS load_dataset
       IMPORTING iv_artifact_id  TYPE string
                 iv_need_analyze TYPE abap_bool DEFAULT abap_false
+                iv_session_id   TYPE string OPTIONAL
+                iv_browser      TYPE abap_bool DEFAULT abap_false
       EXPORTING es_ds           TYPE zcl_ai_odata_shaper=>ty_dataset
                 ev_label        TYPE string
                 ev_report_id    TYPE string
@@ -169,7 +174,8 @@ CLASS zcl_ai_result_query DEFINITION
                 gs_cache_ds    TYPE zcl_ai_odata_shaper=>ty_dataset,
                 gv_cache_label TYPE string,
                 gv_cache_rid   TYPE string,
-                gv_cache_sess  TYPE string.
+                gv_cache_sess  TYPE string,
+                gt_cache_noadd TYPE tt_str.
 
     CLASS-METHODS cfg_int
       IMPORTING iv_key     TYPE string
@@ -186,6 +192,8 @@ CLASS zcl_ai_result_query DEFINITION
     CLASS-METHODS load
       IMPORTING iv_artifact_id  TYPE string
                 iv_need_analyze TYPE abap_bool
+                iv_session_id   TYPE string OPTIONAL
+                iv_browser      TYPE abap_bool DEFAULT abap_false
       EXPORTING es_ds           TYPE zcl_ai_odata_shaper=>ty_dataset
                 ev_label        TYPE string
                 ev_report_id    TYPE string
@@ -196,10 +204,11 @@ CLASS zcl_ai_result_query DEFINITION
                 iv_ci     TYPE i
       RETURNING VALUE(rv) TYPE string.
     CLASS-METHODS parse_query
-      IMPORTING is_ds    TYPE zcl_ai_odata_shaper=>ty_dataset
-                iv_json  TYPE string
-      EXPORTING es_q     TYPE ty_query
-                ev_error TYPE string.
+      IMPORTING is_ds      TYPE zcl_ai_odata_shaper=>ty_dataset
+                iv_json    TYPE string
+                it_non_add TYPE tt_str OPTIONAL
+      EXPORTING es_q       TYPE ty_query
+                ev_error   TYPE string.
     " 两个值比较: -1 / 0 / 1(都是数值按数值比, 否则按大写文字比)
     CLASS-METHODS compare
       IMPORTING iv_a      TYPE string
@@ -318,7 +327,7 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    " 类型先核一遍: 只认报表执行与 Fiori 报表的结果(组合结果 / 数据分析结果另有链路)
+    " 类型先核一遍: 支持报表执行 / Fiori 报表 / 组合分析结果(V2.0 原生支持 COMBO_RESULT)
     DATA lv_art_k TYPE zai_artifact-artifact_id.
     lv_art_k = lv_art.
     SELECT SINGLE artifact_type FROM zai_artifact
@@ -326,6 +335,29 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
       INTO @DATA(lv_type).
     IF sy-subrc <> 0.
       ev_error = '结果不存在或不属于当前用户'.
+      RETURN.
+    ENDIF.
+    DATA lt_noadd TYPE tt_str.
+    IF lv_type = zcl_ai_combo_service=>gc_art_type.
+      zcl_ai_combo_service=>load_combo_dataset(
+        EXPORTING iv_artifact_id = lv_art
+                  iv_session_id  = iv_session_id
+                  iv_browser     = iv_browser
+        IMPORTING es_ds          = es_ds
+                  ev_label       = ev_label
+                  ev_session_id  = ev_session_id
+                  et_non_add     = lt_noadd
+                  ev_error       = ev_error ).
+      IF ev_error IS NOT INITIAL.
+        CLEAR es_ds.
+        RETURN.
+      ENDIF.
+      gv_cache_art   = lv_art.
+      gs_cache_ds    = es_ds.
+      gv_cache_label = ev_label.
+      gv_cache_rid   = 'COMBO'.
+      gv_cache_sess  = ev_session_id.
+      gt_cache_noadd = lt_noadd.
       RETURN.
     ENDIF.
     IF lv_type <> 'REPORT_RESULT' AND lv_type <> 'FIORI_RESULT'.
@@ -355,6 +387,7 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
     gv_cache_label = ev_label.
     gv_cache_rid   = ev_report_id.
     gv_cache_sess  = ev_session_id.
+    CLEAR gt_cache_noadd.
 
   ENDMETHOD.
 
@@ -569,6 +602,16 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
           RETURN.
         ENDIF.
         READ TABLE is_ds-columns INTO DATA(ls_mc) INDEX ls_m-ci.
+        IF ( ls_m-agg = 'SUM' OR ls_m-agg = 'AVG' ) AND it_non_add IS NOT INITIAL.
+          DATA(lv_mc_n) = norm( ls_mc-name ).
+          LOOP AT it_non_add INTO DATA(lv_na_col).
+            IF norm( lv_na_col ) = lv_mc_n.
+              ev_error = |列「{ col_label( is_ds = is_ds iv_ci = ls_m-ci ) }」因主表多行匹配被重复带入，属于单行参考属性，| &&
+                         |不可直接做 { to_lower( ls_m-agg ) }（会重复计入）；可用 max / min 查看单行参考值，或先按关联列汇总再对账。|.
+              RETURN.
+            ENDIF.
+          ENDLOOP.
+        ENDIF.
         IF ( ls_m-agg = 'SUM' OR ls_m-agg = 'AVG' ) AND ls_mc-is_numeric = abap_false.
           ev_error = |列「{ col_label( is_ds = is_ds iv_ci = ls_m-ci ) }」不是数值列, 不能 { to_lower( ls_m-agg ) }; | &&
                      |可以用 count / count_distinct / max / min|.
@@ -866,9 +909,9 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
       ENDIF.
       lt_cols = is_q-columns.
       IF lt_cols IS INITIAL.
-        LOOP AT is_ds-columns TRANSPORTING NO FIELDS.
-          APPEND sy-tabix TO lt_cols.
-        ENDLOOP.
+        DO lines( is_ds-columns ) TIMES.
+          APPEND sy-index TO lt_cols.
+        ENDDO.
       ELSEIF lv_sci > 0.
         " 排序列没选上也带上(不然看不出排序依据)
         READ TABLE lt_cols TRANSPORTING NO FIELDS WITH KEY table_line = lv_sci.
@@ -908,15 +951,16 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
         READ TABLE ls_row-cells INTO lv_v INDEX lv_ci.
         lv_v = condense( lv_v ).
         APPEND lv_v TO ls_g-keys.
-        ls_g-gkey = ls_g-gkey && lv_v && |\t|.
+        " 记录各列长度，内容含制表符时也能区分不同的分组
+        ls_g-gkey = ls_g-gkey && |{ strlen( lv_v ) }:{ lv_v }|.
       ENDLOOP.
       READ TABLE lt_g ASSIGNING <ls_g> WITH TABLE KEY gkey = ls_g-gkey.
       IF sy-subrc <> 0.
-        LOOP AT is_q-metrics TRANSPORTING NO FIELDS.
+        DO lines( is_q-metrics ) TIMES.
           APPEND 0 TO ls_g-vals.
           APPEND 0 TO ls_g-cnts.
           APPEND 0 TO ls_g-has.
-        ENDLOOP.
+        ENDDO.
         ls_g-ord = lines( lt_g ) + 1.
         INSERT ls_g INTO TABLE lt_g ASSIGNING <ls_g>.
       ENDIF.
@@ -969,11 +1013,11 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
     " 不分组且没有行: 仍给一行(行数 0)
     IF is_q-group_by IS INITIAL AND lt_g IS INITIAL.
       CLEAR ls_g.
-      LOOP AT is_q-metrics TRANSPORTING NO FIELDS.
+      DO lines( is_q-metrics ) TIMES.
         APPEND 0 TO ls_g-vals.
         APPEND 0 TO ls_g-cnts.
         APPEND 0 TO ls_g-has.
-      ENDLOOP.
+      ENDDO.
       INSERT ls_g INTO TABLE lt_g.
     ENDIF.
 
@@ -1130,6 +1174,8 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
   METHOD load_dataset.
     load( EXPORTING iv_artifact_id  = iv_artifact_id
                     iv_need_analyze = iv_need_analyze
+                    iv_session_id   = iv_session_id
+                    iv_browser      = iv_browser
           IMPORTING es_ds           = es_ds
                     ev_label        = ev_label
                     ev_report_id    = ev_report_id
@@ -1292,6 +1338,8 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
     IF ev_error IS INITIAL.
       load( EXPORTING iv_artifact_id  = iv_artifact_id
                       iv_need_analyze = iv_need_analyze
+                      iv_session_id   = iv_session_id
+                      iv_browser      = iv_browser
             IMPORTING es_ds           = ls_ds
                       ev_label        = lv_label
                       ev_report_id    = lv_rid
@@ -1306,11 +1354,12 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
     ENDIF.
 
     " V1.1: 查询主体挪到 query_dataset(关联查表 ZCL_AI_RESULT_LOOKUP 复用)
-    query_dataset( EXPORTING is_ds       = ls_ds
+    query_dataset( EXPORTING is_ds        = ls_ds
                              iv_args_json = iv_args_json
                              iv_res_text  = |{ zcl_ai_task_service=>short_id( iv_artifact_id ) }「{ lv_label }」|
                              iv_source    = |RESULT:{ zcl_ai_task_service=>short_id( iv_artifact_id ) }|
                              iv_label     = lv_label
+                             it_non_add   = gt_cache_noadd
                    IMPORTING ev_json      = ev_json
                              es_ds        = es_ds
                              ev_label     = ev_label
@@ -1327,7 +1376,7 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
           lv_match TYPE i.
     CLEAR: ev_json, es_ds, ev_label, ev_detail, ev_error.
 
-    parse_query( EXPORTING is_ds = is_ds iv_json = iv_args_json
+    parse_query( EXPORTING is_ds = is_ds iv_json = iv_args_json it_non_add = it_non_add
                  IMPORTING es_q = ls_q ev_error = ev_error ).
     IF ev_error IS INITIAL.
       execute( EXPORTING is_ds = is_ds is_q = ls_q

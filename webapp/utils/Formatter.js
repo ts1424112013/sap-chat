@@ -337,22 +337,28 @@ sap.ui.define([], function () {
                  * @param {string} [sHint] 右侧提示（后端推荐的图形）
                  * @param {string} [sAllText] 20261024：给了就加「查看全部」主按钮（data-act="all"）
                  * @param {boolean} [bSched] 20261104：结果卡加「设为定时」（data-act="sched-add"）
-                 * @param {string} [sRelay] 20261105（报表接力）：给了就加「和结果 X 关联」（data-act="relay-join"，X = 来源结果短号）
+                 * @param {string} [sRelay] 20261105（报表接力）：给了就加「和结果 X 一起分析」（data-act="relay-join"，X = 来源结果短号）
                  * @param {string} [sCsvText] 自定义 CSV 导出按钮文字
+                 * @param {object|boolean} [oComboOpt] V3.0：仅正式报表结果传 {art, picked} 显示「+ 一起分析」/「已选 ✓」
                  * @returns {string} HTML（动态文本都经 escapeHtml）
                  */
-                dataToolsHtml: function (sDsIdx, sHint, sAllText, bSched, sRelay, sCsvText) {
+                dataToolsHtml: function (sDsIdx, sHint, sAllText, bSched, sRelay, sCsvText, oComboOpt) {
                         var sDs = sDsIdx === undefined ? "" : ' data-ds="' + String(parseInt(sDsIdx, 10) || 0) + '"';
+                        var bCombo = !!oComboOpt;
+                        var bPicked = !!(oComboOpt && oComboOpt.picked);
+                        var sArtAttr = oComboOpt && oComboOpt.art ? ' data-art="' + this.escapeHtml(oComboOpt.art) + '"' : "";
                         // 20261024：大结果集只画了预览时，最前面加「查看全部 N 行」（打开分页查看器），它当主按钮
                         return '<div class="dataTools"' + sDs + ">" +
                                 (sAllText ? '<button type="button" class="dtBtn dtPrimary" data-act="all">' + this.escapeHtml(sAllText) + "</button>" : "") +
                                 '<button type="button" class="dtBtn' + (sAllText ? "" : " dtPrimary") + '" data-act="chart">生成图表</button>' +
                                 '<button type="button" class="dtBtn" data-act="copy">复制表格</button>' +
                                 '<button type="button" class="dtBtn" data-act="csv">' + this.escapeHtml(sCsvText || "导出 CSV") + "</button>" +
-                                '<button type="button" class="dtBtn dtCombo" data-act="combo-add" title="放进右侧组合分析，和别的结果一起看">加入组合</button>' +
+                                (bCombo ? '<button type="button" class="dtBtn dtCombo' + (bPicked ? " dtComboOn" : "") + '" data-act="combo-add"' + sArtAttr +
+                                        ' title="' + (bPicked ? "点击移出一起分析" : "选入输入框上方，和其他报表一起发给模型分析") + '">' +
+                                        (bPicked ? "已选 ✓" : "+ 一起分析") + "</button>" : "") +
                                 (bSched ? '<button type="button" class="dtBtn dtSched" data-act="sched-add" title="按这次的参数定时运行（日期可改成相对日期）">设为定时</button>' : "") +
-                                (sRelay ? '<button type="button" class="dtBtn dtRelay" data-act="relay-join" title="把上一份结果和这份放进右侧组合分析，按带入的那一列关联">和结果 ' +
-                                        this.escapeHtml(sRelay) + " 关联</button>" : "") +
+                                (sRelay ? '<button type="button" class="dtBtn dtRelay" data-act="relay-join" title="把上一份报表和这份报表一起加入输入框上方，直接对比提问">和结果 ' +
+                                        this.escapeHtml(sRelay) + " 一起分析</button>" : "") +
                                 (sHint ? '<span class="dtHint">' + this.escapeHtml(sHint) + "</span>" : "") +
                                 "</div>";
                 },

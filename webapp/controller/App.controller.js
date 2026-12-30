@@ -18,6 +18,7 @@ sap.ui.define([
         "sap/ui/util/Storage",
         "zai/chat/service/ChatService",
         "zai/chat/service/BrowserAgentService",
+        "zai/chat/service/DirectLlmService",
         "zai/chat/service/TraceService",
         "zai/chat/utils/Formatter",
         "zai/chat/utils/ChartRenderer",
@@ -48,8 +49,9 @@ sap.ui.define([
         "zai/chat/controller/mixin/SchedulePanel",
         "zai/chat/controller/mixin/BrowserAgentPanel",
         "zai/chat/controller/mixin/RunTimeline",
-        "zai/chat/controller/mixin/McpPanel"
-], function (Controller, JSONModel, Item, MessageToast, MessageBox, CustomListItem, HBox, VBox, Text, Button, Link, FlexItemData, Dialog, Input, InstanceManager, HTML, Storage, ChatService, BrowserAgentService, TraceService, Formatter, ChartRenderer, ChartBuilder, ChartFx, AskCard, DataGrid, LingXiMark, LingXiState, OfflineNotice, WelcomeToast, HeroGreeting, UndoToast, SessionGroups, SceneModels, SettingsPanel, EvalPanel, RunTracker, AuthPanel, AuthApprove, CatalogPanel, FioriPanel, SessionMessages, SkillPanel, ResultRestore, ComboPanel, UserAccessPanel, SchedulePanel, BrowserAgentPanel, RunTimeline, McpPanel) {
+        "zai/chat/controller/mixin/McpPanel",
+        "zai/chat/controller/mixin/DirectMediaPanel"
+], function (Controller, JSONModel, Item, MessageToast, MessageBox, CustomListItem, HBox, VBox, Text, Button, Link, FlexItemData, Dialog, Input, InstanceManager, HTML, Storage, ChatService, BrowserAgentService, DirectLlmService, TraceService, Formatter, ChartRenderer, ChartBuilder, ChartFx, AskCard, DataGrid, LingXiMark, LingXiState, OfflineNotice, WelcomeToast, HeroGreeting, UndoToast, SessionGroups, SceneModels, SettingsPanel, EvalPanel, RunTracker, AuthPanel, AuthApprove, CatalogPanel, FioriPanel, SessionMessages, SkillPanel, ResultRestore, ComboPanel, UserAccessPanel, SchedulePanel, BrowserAgentPanel, RunTimeline, McpPanel, DirectMediaPanel) {
         "use strict";
 
         /**
@@ -153,7 +155,10 @@ sap.ui.define([
                                 // ---- V16：运行状态可视化 ----
                                 activityText: "",               // 顶栏运行指示（生成中 / Agent 运行中 / 报表执行中）
                                 logoState: "idle",              // 灵犀：等待思考 / 正文输出或后台运行 / 空闲
-                                jumpVisible: false              // "回到底部"浮钮
+                                jumpVisible: false,             // "回到底部"浮钮
+                                // ---- 20261229：图片粘贴（视觉识别）与前端直连流式 ----
+                                pendingImages: [],
+                                direct: { on: false, endpointUrl: "", apiKey: "", authType: "", apiModel: "" }
                         });
                         this.getView().setModel(oChatModel, "chat");
 
@@ -378,6 +383,8 @@ sap.ui.define([
                         this._scInit();
                         // 20261107：浏览器 Agent 引擎（Deep Agents）—— 个人开关 + 上次的文件夹
                         this._baInit();
+                        // 20261229：前端直连流式设置
+                        if (this._dlInit) { this._dlInit(); }
                         var oUser = ChatService.getAppUser();
                         // V16：侧栏底部用户信息（头像缩写取账号，SAP 账号均为拉丁字母）
                         var oSettings = this.getView().getModel("settings");
@@ -587,6 +594,8 @@ sap.ui.define([
                         this._bindImageActions();
                         this._bindDataActions();
                         this._cbxRender();   // 20261031：右侧组合分析面板（ComboPanel）
+                        if (this._imgInit) { this._imgInit(); }
+                        if (this._imgRenderStrip) { this._imgRenderStrip(); }
                 },
 
                 /**
@@ -771,23 +780,31 @@ sap.ui.define([
                                 return;
                         }
 
-                        if (!sText) {
+                        var aImages = this._imgGetPending ? this._imgGetPending() : [];
+                        if (!sText && !aImages.length) {
                                 return;
+                        }
+
+                        // V3.0：输入框上方附带了多报表胶囊 → 由 ComboPanel 建轻名片包并直接发送
+                        if (this._cbxHasItems && this._cbxHasItems()) {
+                                if (this._cbxSendAttached(sText)) {
+                                        return;
+                                }
                         }
 
                         // ---------- V12/V13：按当前会话模式分流 ----------
                         var oCtx = oChatModel.getProperty("/currentSession") || {};
                         if (oCtx.mode === "AGENT") {
                                 if (!this._skillSendReady()) { return; }
-                                if (/^\/[^\n]*$/.test(sText) && this._skillModel().getProperty("/canPick")) {
+                                if (sText && !aImages.length && /^\/[^\n]*$/.test(sText) && this._skillModel().getProperty("/canPick")) {
                                         this._openSkills(this.byId(oChatModel.getProperty("/heroVisible") ? "heroInput" : "msgInput"), true);
                                         return;
                                 }
                                 this._flySendPlane();
-                                this._sendAgentMessage(sText);
+                                this._sendAgentMessage(sText, { images: aImages });
                         } else {
                                 this._flySendPlane();
-                                this._sendChatMessage(sText);
+                                this._sendChatMessage(sText, aImages);
                         }
                 },
 
@@ -824,32 +841,35 @@ sap.ui.define([
                 },
 
                 /**
-                  * V12：对话模式发送 —— 后端走 AnalyzeCode
+                  * V12：对话模式发送 —— 后端走 AnalyzeCode（开启直连流式时走 DirectLlmService）
                   */
-                _sendChatMessage: function (sText) {
+                _sendChatMessage: function (sText, aImages) {
                         this._executeSend({
                                 mode: "CHAT",
                                 displayText: sText,
                                 meta: "",
-                                question: sText
+                                question: sText,
+                                images: aImages || []
                         });
                 },
 
                 /**
                   * V13：Agent 消息发送 —— 连续对话语义（不再是单次任务）。
                   */
-                _sendAgentMessage: function (sText) {
+                _sendAgentMessage: function (sText, oOpt) {
                         var oChatModel = this.getView().getModel("chat");
                         var oCtx = oChatModel.getProperty("/currentSession") || {};
-                        var sMeta = "";
+                        var aMeta = [];
                         var oSkill = this._skillModel().getProperty("/selected");
-                        if (oSkill) { sMeta = "技能：" + oSkill.name + " v" + oSkill.version; }
+                        if (oSkill) { aMeta.push("技能：" + oSkill.name + " v" + oSkill.version); }
+                        if (oOpt && oOpt.comboMeta) { aMeta.push(oOpt.comboMeta); }
                         this._executeSend({
                                 mode: "AGENT",
                                 agentType: oCtx.agentType || "",
                                 displayText: sText,
-                                meta: sMeta,
-                                question: sText
+                                meta: aMeta.join(" · "),
+                                question: sText,
+                                images: (oOpt && oOpt.images) || []
                         });
                 },
 
@@ -886,7 +906,10 @@ sap.ui.define([
                                 return;
                         }
 
-                        var sText = oCfg.displayText;
+                        var sText = oCfg.displayText || "";
+                        var aImages = Array.isArray(oCfg.images) ? oCfg.images.slice() : [];
+                        var sTitleSeed = sText || (aImages.length ? "[图片] " + (aImages[0].name || "图片识别") : "");
+                        var sStorageQ = (oCfg.question || "").trim() || (aImages.length ? "[图片 × " + aImages.length + "] 请查看并分析图片内容" : "");
                         this._rememberSessionModel(sSessionId, sModelId);   // 20261020：这个会话以后打开还用这个模型
                         // 20261029：本次是否思考 —— 输入框有「深度思考」按钮时按按钮（发 X / N），
                         // 没有按钮（模型没配思考参数 / SEGW 还没加 Think 参数）时按模型管理里的开关（不发）
@@ -894,7 +917,7 @@ sap.ui.define([
                         var bThinkNow = bThinkBtn ? ChatService.effectiveThink(sModelId) : ChatService.isThinkOn(sModelId);
 
                         // 确保左侧历史列表出现当前会话（Agent 任务置进行中）
-                        this._ensureSessionEntry(sSessionId, sText, oCfg.mode,
+                        this._ensureSessionEntry(sSessionId, sTitleSeed, oCfg.mode,
                                 oCfg.agentType, bAgent ? "RUNNING" : "IDLE");
 
                         // ---------- 空状态 → 对话/任务态 ----------
@@ -903,14 +926,19 @@ sap.ui.define([
                         // ---------- 推入用户消息（V13：Agent 也是普通聊天气泡，不标任务目标） ----------
                         // 20261025：记下发给后端的原文（「重新生成」用）和发送时刻（新气泡升起动效用）
                         var oUserEntry = this._buildEntry("user", sText, "", oCfg.meta);
-                        oUserEntry.question = oCfg.question;
+                        oUserEntry.question = sStorageQ;
                         oUserEntry.sentAt = Date.now();
+                        if (aImages.length && this._imgBubbleHtml) {
+                                oUserEntry.images = aImages;
+                                oUserEntry.html = this._imgBubbleHtml(aImages) + (sText ? oUserEntry.html : "");
+                        }
                         oChatModel.getProperty("/messages").push(oUserEntry);
                         // V16：卡片联动的后续消息（选项/自由输入）不清空用户正在写的草稿
                         if (!oCfg.keepInput) {
                                 oChatModel.setProperty("/input", "");
                                 var oSentState = this._mSessionMessages && this._mSessionMessages[sSessionId];
                                 if (oSentState) { oSentState.draft = ""; }
+                                if (aImages.length && this._imgClear) { this._imgClear(); }
                         }
                         this._refreshMessages();
                         this._scrollToBottom();
@@ -1055,7 +1083,9 @@ sap.ui.define([
                                 mode: oCfg.mode,
                                 agentType: oCfg.agentType,
                                 sessionId: sSessionId,
-                                question: oCfg.question,
+                                question: oCfg.question || "",
+                                storageQuestion: sStorageQ,
+                                images: aImages,
                                 modelId: sModelId,
                                 taskId: bAgent ? (oCurTask.taskId || "") : "",
                                 clientRequestId: sCid,
@@ -1066,7 +1096,48 @@ sap.ui.define([
                                 skillId: bAgent ? this._skillRequestId() : "",
                                 think: bThinkBtn ? (bThinkNow ? "X" : "N") : ""
                         };
-                        var pReq = bBrowser ? this._baSend(oSendArgs, oPending) : ChatService.sendByMode(oSendArgs);
+
+                        // 20261229：对话模式开启「前端直连流式」→ 浏览器直接 SSE 流式请求模型并实时渲染
+                        if (!bAgent && this._dlActive && this._dlActive() && this._dlSendChat) {
+                                return this._dlSendChat(oSendArgs, oPending, iAssistantIdx, sSendToken, fnIsCurrent, fnFinish, fnSetError)
+                                        .then(function (v) { that._sessRunDone(sSendToken); return v; },
+                                              function (e) { that._sessRunDone(sSendToken); throw e; });
+                        }
+
+                        var pReq;
+                        if (!bAgent && aImages.length) {
+                                // 对话模式未开直连但附带了图片：后端走 /sap/bc/zai_agent/chat/send 多模态转发；演示模式直接模拟
+                                if (ChatService.getMode() === "mock") {
+                                        pReq = Promise.resolve({
+                                                status: "OK",
+                                                answer: "已收到你附带的 **" + aImages.length + " 张图片**（演示模式）。连接真实多模态模型后将直接识别图片内容。",
+                                                elapsedMs: 320,
+                                                modelId: sModelId
+                                        });
+                                } else {
+                                        pReq = DirectLlmService.sendSapMultimodalChat({
+                                                sessionId: sSessionId,
+                                                modelId: sModelId,
+                                                question: oCfg.question || "请查看并分析这张图片。",
+                                                storageQuestion: sStorageQ,
+                                                images: aImages,
+                                                history: this._dlChatHistory ? this._dlChatHistory(oPending.uid) : [],
+                                                systemPrompt: "你是「灵犀」，公司内部 SAP 智能业务助手。请用清晰简洁的中文结合用户附带的图片回答问题。",
+                                                think: oSendArgs.think,
+                                                authHeader: ChatService._basicHeader ? ChatService._basicHeader() : ""
+                                        }).then(function (r) {
+                                                return {
+                                                        status: "OK",
+                                                        answer: (r && r.answer) || "",
+                                                        reasoning: (r && r.reasoning) || "",
+                                                        elapsedMs: (r && r.elapsedMs) || 0,
+                                                        modelId: (r && r.modelId) || sModelId
+                                                };
+                                        });
+                                }
+                        } else {
+                                pReq = bBrowser ? this._baSend(oSendArgs, oPending) : ChatService.sendByMode(oSendArgs);
+                        }
                         if (bAgent && !bBrowser) {
                                 this._startLive(oPending, sCid, sSessionId);
                         }
@@ -1091,8 +1162,10 @@ sap.ui.define([
                                         // V11~V13：Agent 的 TIMEOUT/DENIED/ERROR 已由后端护栏生成
                                         // 可读降级文案（不含原始堆栈），按正常回答渲染并附过程摘要
                                         // V16：对话模式也标注耗时（后端 ElapsedMs）
-                                        var sDoneMeta = bAgent ? that._agentMeta(oRes)
-                                                : (oRes.elapsedMs ? oRB.getText("chatElapsed", [(oRes.elapsedMs / 1000).toFixed(1)]) : "");
+                                        var sDoneMeta = bBrowser
+                                                ? (oRes.status === "STOPPED" ? oRB.getText("stopped") : "")
+                                                : (bAgent ? that._agentMeta(oRes)
+                                                        : (oRes.elapsedMs ? oRB.getText("chatElapsed", [(oRes.elapsedMs / 1000).toFixed(1)]) : ""));
                                         if (bAgent) {
                                                 // HTTP 已结束：立即收口，空/坏 Trace 也不能继续显示正在执行。
                                                 // 20261110（11.10 #10）：数据表等正文打完再放出来，不能回答还在打字、大表已经先出来
@@ -1110,6 +1183,31 @@ sap.ui.define([
                                         oChoice = that._splitChoiceLine ? that._splitChoiceLine(sAnswer) : null;
                                         if (oChoice) {
                                                 sAnswer = oChoice.text;
+                                        }
+                                        // 20261229：前端直连已实时流式输出的正文不再重放假打字机动画，直接最终定稿
+                                        if (bBrowser && oRes.streamed) {
+                                                var sFinalMd = Formatter.stripRepeatedTables(sAnswer, oAnalysisLater && oAnalysisLater.datasets);
+                                                var sFinalHtml = Formatter.sanitizeHtml(Formatter.markdownToHtml(sFinalMd));
+                                                oChatModel.setProperty("/messages/" + iAssistantIdx + "/raw", sAnswer);
+                                                oChatModel.setProperty("/messages/" + iAssistantIdx + "/html", sFinalHtml);
+                                                oChatModel.setProperty("/messages/" + iAssistantIdx + "/meta", sDoneMeta || "");
+                                                oChatModel.setProperty("/messages/" + iAssistantIdx + "/time", Formatter.formatTime(""));
+                                                oChatModel.setProperty("/messages/" + iAssistantIdx + "/streaming", false);
+                                                var oBodyCtrl = that._findMsgBodyCtrl(iAssistantIdx);
+                                                if (oBodyCtrl && oBodyCtrl.getDomRef()) {
+                                                        oBodyCtrl.getDomRef().innerHTML = sFinalHtml;
+                                                }
+                                                if (oAnalysisLater) {
+                                                        that._attachAnalysisLater(oPending, iAssistantIdx, oAnalysisLater);
+                                                }
+                                                if (oChoice) {
+                                                        that._attachChoices(oPending, iAssistantIdx, oChoice.options);
+                                                }
+                                                fnFinish();
+                                                if (fnIsCurrent()) {
+                                                        that._attachAskCard(iAssistantIdx, sAnswer, oRes, sSessionId);
+                                                }
+                                                return;
                                         }
                                         // 20261029：先放思考过程（对话：在思考区里打出来，打完收起；Agent：边跑边看已逐轮
                                         // 显示过，直接收起放在回答上方），再打正文。思考只在 reasoning 里，sAnswer 不含
@@ -1542,7 +1640,10 @@ sap.ui.define([
                         oChatModel.setProperty(sPath + "/requestPending", false);
                         oChatModel.setProperty(sPath + "/thinkingLabel", "");
                         oChatModel.setProperty(sPath + "/thinking", oFinished);
-                        oChatModel.setProperty(sPath + "/meta", this._agentMeta(oRes));
+                        // 新引擎过程时间线（tl）本身已简洁展示步数与耗时，标题行不再重复显示「N轮·N次工具·Xs」
+                        oChatModel.setProperty(sPath + "/meta", oOld.tl
+                                ? (oRes.status === "STOPPED" ? this._rb().getText("stopped") : "")
+                                : this._agentMeta(oRes));
                         oChatModel.setProperty(sPath + "/skillTag", this._skillTagOf(oFinished));
                         // V1.3：数据分析结果（ChatService._sanitizeAnalysis 已复核，
                         // 无数据分析路径时为 null，不影响普通 Agent 回答）
@@ -1622,9 +1723,7 @@ sap.ui.define([
                                         if (oDs.elapsedMs) {
                                                 aMeta.push(oDs.elapsedMs + "ms");
                                         }
-                                        // 20261031：有数据的表头可拖进右侧「组合分析」（ComboPanel）
-                                        s += '<div class="analysisDsHead"' + (oEntry && oDs.rows.length ? ' draggable="true" data-ds="' + iDs + '" title="' +
-                                                esc(oRB.getText("comboDragTip")) + '"' : "") + '><span class="dsGrip" aria-hidden="true"></span><span class="dsName">' + esc(oDs.name) +
+                                        s += '<div class="analysisDsHead"><span class="dsName">' + esc(oDs.name) +
                                                 '</span><span class="dsMeta">' + esc(aMeta.join(" · ")) + "</span></div>";
                                         if (!oDs.rows.length) {
                                                 s += '<div class="analysisDsEmpty">' + esc(oRB.getText("analysisEmpty")) + "</div>";
@@ -1636,13 +1735,20 @@ sap.ui.define([
                                                 // 20261104：结果卡（有结果号的报表执行 / Fiori 结果）可以「设为定时」；
                                                 // 后端支不支持是异步探测的，按钮总是画出来，由 body.schedOn 控制显示（刷新后恢复的卡片也有）
                                                 var bSched = !!(oEntry && oEntry.localResult && oEntry.artifactId && iDs === 0 && !oEntry.combo);
+                                                // V3.0：仅正式报表结果卡（REPORT_RESULT / 开放分析的 FIORI_RESULT）显示「+ 一起分析」
+                                                var bComboable = bSched && !(oEntry.fiori && !oEntry.fiori.analyzable);
+                                                var oComboOpt = bComboable ? {
+                                                        art: oEntry.artifactId,
+                                                        picked: !!(that._cbxHasArt && that._cbxHasArt(oEntry.artifactId))
+                                                } : null;
                                                 s += Formatter.dataToolsHtml(iDs, oHint ? oRB.getText("chartSuggest",
                                                         [ChartRenderer.typeText(oHint.type)]) : "",
                                                         bPartial ? oRB.getText("dgShowLoaded", [oDs.rows.length]) :
                                                                 bPreview ? oRB.getText("dgShowAll", [oDs.rows.length]) : oRB.getText("dgFilterView"), bSched,
-                                                        // 20261105（报表接力）：这份结果是从上一份结果带参数跑出来的 → 「和结果 X 关联」
+                                                        // 20261105（报表接力）：这份结果是从上一份结果带参数跑出来的 → 「和结果 X 一起分析」
                                                         oEntry && oEntry.relay && iDs === 0 ? (oEntry.relay.srcShort || "上一份") : "",
-                                                        oDs.exportQuery ? oRB.getText("analysisCsvMatches") : bPartial ? oRB.getText("analysisCsvPreview") : "");
+                                                        oDs.exportQuery ? oRB.getText("analysisCsvMatches") : bPartial ? oRB.getText("analysisCsvPreview") : "",
+                                                        oComboOpt);
                                                 // 20261011：该表生成的图表就放在这张表下方
                                                 s += oEntry ? that._chartDeckHtml(oEntry, "ds:" + iDs) : "";
                                         }
@@ -1796,6 +1902,7 @@ sap.ui.define([
                         }
                         this._sAbortToken = this._sStreamToken;
                         this._sStreamToken = "";
+                        if (this._dlStop) { this._dlStop(); }
                         var sBrowserProgress = this._baStop();  // 浏览器引擎中断时立即保留进度
                         this._stopThinkingTicker();   // V13：Agent 等待期思考状态一并停止
                         if (this._mSessRun) {
@@ -1841,6 +1948,7 @@ sap.ui.define([
                  */
                 _releaseBusy: function () {
                         this._sStreamToken = "";
+                        if (this._dlStop) { this._dlStop(); }
                         this._stopThinkingTicker();
                         var oChatModel = this.getView().getModel("chat");
                         if (oChatModel.getProperty("/busy")) {
@@ -1996,6 +2104,10 @@ sap.ui.define([
                                 sMode === "AGENT" && !!oCtx.id && oCtx.status !== "IDLE");
                         // 20261020：模型是会话级的 —— 换成这个会话记住的模型
                         this._applySessionModel();
+                        // V3.0：切会话时同步附件条跨会话标记与 Popover 本会话报表清单
+                        if (this._cbxRender) {
+                                this._cbxRender();
+                        }
                 },
 
                 /** 模式外观同步：分段按钮选中态（纯 CSS）/ 顶栏徽标（仅 对话|Agent）/
@@ -2152,8 +2264,13 @@ sap.ui.define([
                   * 优先恢复本页缓存；首次打开或普通回复被中断时回读后端并合并本地卡片。
                   */
                 _loadHistoryFor: function (sSid, bAgentTask) {
+                        var that = this;
                         this._releaseBusy();
-                        return this._readSessionHistory(sSid, bAgentTask).catch(function (sErr) {
+                        return this._readSessionHistory(sSid, bAgentTask).then(function () {
+                                if (that._cbxRender) {
+                                        that._cbxRender();
+                                }
+                        }).catch(function (sErr) {
                                 console.warn("[ChatService] 历史加载失败: " + sErr);
                         });
                 },
@@ -3003,16 +3120,6 @@ sap.ui.define([
                                                 }
                                         });
                                 });
-                                // 组合结果先准备好了，首问发送前会话还未写入 SAP 的会话列表。
-                                (that._aAllSessions || []).forEach(function (oLocal) {
-                                        var oState = that._mSessionMessages && that._mSessionMessages[oLocal.SessionId];
-                                        if (!oState || !oState.pendingCombo) { return; }
-                                        if (oSeen[oLocal.SessionId]) {
-                                                oState.pendingCombo = false;
-                                        } else {
-                                                aAll.unshift(oLocal);
-                                        }
-                                });
                                 that._aAllSessions = aAll;        // V12：跨模式缓存
                                 that._oSessHits = null;           // 列表有变化：搜索结果按最新数据重查
                                 that._applySessionFilter();
@@ -3022,10 +3129,7 @@ sap.ui.define([
                                         that._restoreStartupWorkspace();
                                 }
                         }).catch(function () {
-                                that._aAllSessions = (that._aAllSessions || []).filter(function (oLocal) {
-                                        var oState = that._mSessionMessages && that._mSessionMessages[oLocal.SessionId];
-                                        return oState && oState.pendingCombo;
-                                });
+                                that._aAllSessions = [];
                                 that._mSessMore = {};
                                 that._applySessionFilter();
                         });
@@ -3103,14 +3207,6 @@ sap.ui.define([
                                 };
                                 ChatService.getSessions({ mode: sMode, top: iN + 1, search: sQ }).then(function (a) {
                                         var aRows = that._normSessRows(a);
-                                        var mSeen = {};
-                                        aRows.forEach(function (r) { mSeen[r.SessionId] = true; });
-                                        that._localSessions(sMode, sQ).forEach(function (oLocal) {
-                                                var oSt = that._mSessionMessages && that._mSessionMessages[oLocal.SessionId];
-                                                if (oSt && oSt.pendingCombo && !mSeen[oLocal.SessionId]) {
-                                                        aRows.unshift(oLocal);
-                                                }
-                                        });
                                         fnDone(aRows, aRows.length > iN);
                                 }).catch(function () {
                                         fnDone(that._localSessions(sMode, sQ), false);
@@ -3307,8 +3403,6 @@ sap.ui.define([
                                 }).addStyleClass("sessionItem sessGroupItem sessGroup-" + (o._gkey || ""));
                         }
                         var bAgent = o.Mode === "AGENT";
-                        var oState = this._mSessionMessages && this._mSessionMessages[o.SessionId];
-                        var bPendingCombo = !!(oState && oState.pendingCombo);
                         // 20261104：定时任务的专属会话 = 时钟图标；有新结果 = 未读点
                         var oSched = bAgent && this._scSessInfo ? this._scSessInfo(o.SessionId) : null;
                         var sKind = SessionGroups.kind(o, !!oSched);
@@ -3334,7 +3428,6 @@ sap.ui.define([
                         var oPin = new Button({
                                 icon: o.Pinned === "X" ? "sap-icon://pushpin-on" : "sap-icon://pushpin-off",
                                 type: "Transparent",
-                                enabled: !bPendingCombo,
                                 tooltip: oRB.getText(o.Pinned === "X" ? "sessUnpin" : "sessPin"),
                                 press: this.onPinSession.bind(this)
                         }).addStyleClass("sessPinBtn" + (o.Pinned === "X" ? " pinned" : ""));
@@ -3345,7 +3438,6 @@ sap.ui.define([
                         var oRename = new Button({
                                 icon: "sap-icon://edit",
                                 type: "Transparent",
-                                enabled: !bPendingCombo,
                                 tooltip: oRB.getText("sessRename"),
                                 press: this.onRenameSession.bind(this)
                         });
@@ -3380,7 +3472,7 @@ sap.ui.define([
                         // 20261025：双击标题就地改名（按钮区里的双击不算）
                         var that = this;
                         oItem.attachBrowserEvent("dblclick", function (oEv) {
-                                if (bPendingCombo || (oEv.target && oEv.target.closest && oEv.target.closest(".sessActions, .sessRenameInput"))) {
+                                if (oEv.target && oEv.target.closest && oEv.target.closest(".sessActions, .sessRenameInput")) {
                                         return;
                                 }
                                 that._startInlineRename(o.SessionId);
@@ -3514,18 +3606,10 @@ sap.ui.define([
                                         if (that._oPendingDel === oPend) {
                                                 that._oPendingDel = null;
                                         }
-                                        var oState = that._mSessionMessages && that._mSessionMessages[sSid];
-                                        var bLocalDraft = oState && oState.pendingCombo && !oState.messages.some(function (m) { return m.role === "user"; });
-                                        var pDelete = bLocalDraft ? Promise.resolve() : ChatService.deleteSession(sSid);
-                                        pDelete.then(function () {
+                                        ChatService.deleteSession(sSid).then(function () {
                                                 delete that._mDelHidden[sSid];
                                                 that._forgetSession(sSid);
-                                                if (bLocalDraft) {
-                                                        that._aAllSessions = (that._aAllSessions || []).filter(function (s) { return s.SessionId !== sSid; });
-                                                        that._applySessionFilter();
-                                                } else {
-                                                        that._refreshSessions();
-                                                }
+                                                that._refreshSessions();
                                         }).catch(function (oErr) {
                                                 // 没删成：这一行放回来
                                                 delete that._mDelHidden[sSid];
@@ -3616,6 +3700,9 @@ sap.ui.define([
                         // V16：回到首页（新会话/空会话）→ 重渲染建议标签
                         if (!bList) {
                                 this._renderHeroBubbles();
+                        }
+                        if (this._cbxRender) {
+                                this._cbxRender();
                         }
                 },
 
@@ -3909,7 +3996,7 @@ sap.ui.define([
                 _modelReconnectFor: function (sRole, sText) {
                         if (sRole === "user") { return ""; }
                         var s = String(sText || "");
-                        if (/^（未完成：(?:504\s+)?HTTP 504\b/.test(s)) { return "resume"; }
+                        if (/^（未完成：(?:(?:504\s+)?HTTP 504\b|浏览器等待模型响应超时)/.test(s)) { return "resume"; }
                         return s === "HTTP 504 模型网关响应超时，请重新连接。" || /^错误: HTTP 504\b/.test(s) ||
                                 (sRole === "error" && /^HTTP 504\b/.test(s)) ? "retry" : "";
                 },
@@ -5511,5 +5598,5 @@ sap.ui.define([
                 hasText: function (s) {
                         return !!(s && s.length);
                 }
-        }, SceneModels, SettingsPanel, EvalPanel, RunTracker, AuthPanel, AuthApprove, CatalogPanel, FioriPanel, SessionMessages, SkillPanel, ResultRestore, ComboPanel, UserAccessPanel, SchedulePanel, BrowserAgentPanel, RunTimeline, McpPanel));
+        }, SceneModels, SettingsPanel, EvalPanel, RunTracker, AuthPanel, AuthApprove, CatalogPanel, FioriPanel, SessionMessages, SkillPanel, ResultRestore, ComboPanel, UserAccessPanel, SchedulePanel, BrowserAgentPanel, RunTimeline, McpPanel, DirectMediaPanel));
 });

@@ -27,7 +27,7 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
          * 20261031（二期）：与 ZCL_AI_COMBO_SERVICE=>norm_key 同口径
          */
         function normKey(v) {
-                var s = String(v === null || v === undefined ? "" : v).trim();
+                var s = String(v === null || v === undefined ? "" : v).trim().replace(/ +/g, " ");
                 var m = /^(\d{4})[-./](\d{1,2})[-./](\d{1,2})$/.exec(s);
                 if (m) {
                         return m[1] + ("0" + m[2]).slice(-2) + ("0" + m[3]).slice(-2);
@@ -42,34 +42,62 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
                 return m;
         }
 
+        function unitColumn(c) {
+                return /^(WAERS|MEINS|VRKME|MSEHI|ERFME|BPRME|GEWEI|VOLEH|CURRENCY|UNIT)$/i.test(c.name) ||
+                        /^(币种|幣別|币别|货币|貨幣|单位|單位|计量单位|計量單位)$/.test(String(c.label || "").trim());
+        }
+
+        function isNonMeasure(c) {
+                if (!c) { return false; }
+                if (unitColumn(c)) { return true; }
+                if (/^(WERKS|MATNR|LGORT|AUFNR|EBELN|EBELP|VBELN|POSNR|KUNNR|LIFNR|BUKRS|CHARG|KOSTL|PRCTR|EKORG|EKGRP|VKORG|VTWEG|SPART|GJAHR|MONAT|MBLNR|MJAHR|BELNR|PERNR|PLNUM|RSNUM|BANFN|BNFPO|KOKRS|BWTAR|SOBKZ|DISPO|ARBPL|MATKL)$/i.test(c.name || "")) {
+                        return true;
+                }
+                return /(号|號|码|碼|编号|編號|代码|代碼|行号|行號|项次|項次|序号|序號|年份|期间|期間)$/.test(String(c.label || "").trim());
+        }
+
+        // 老报表经常只给字段名和纯数字样例。工厂、料号、单据号、成本中心和期间仍是标识。
+        function measures(oDs) {
+                var m = numericCols(oDs);
+                (oDs.columns || []).forEach(function (c, i) {
+                        if (isNonMeasure(c)) {
+                                delete m[i];
+                        }
+                });
+                return m;
+        }
+
         function anyTruncated(aDs) {
                 return aDs.some(function (d) { return !!d.truncated; });
         }
 
         /** 两表的候选关联列：标签相同、且两边都不是数值列 */
         function suggestKeys(oBase, oOther) {
-                var mNumA = numericCols(oBase), mNumB = numericCols(oOther);
+                var mNumA = measures(oBase), mNumB = measures(oOther);
                 var aOut = [];
-                var mUsedB = {};
-                (oBase.columns || []).forEach(function (ca, ia) {
-                        if (mNumA[ia]) { return; }
-                        (oOther.columns || []).forEach(function (cb, ib) {
-                                if (mNumB[ib] || mUsedB[ib]) { return; }
-                                // 20261031（二期）：标签相同，或列名相同（老报表程序的标题就是字段名 MATNR，Fiori 是中文）
-                                var bLab = normLabel(lab(ca, ia)) === normLabel(lab(cb, ib));
-                                var bName = !!ca.name && normLabel(ca.name) === normLabel(cb.name);
-                                if (bLab || bName) {
-                                        mUsedB[ib] = true;
-                                        aOut.push({ a: ia, b: ib });
-                                }
+                // 技术字段名优先；同名标题有多个候选时留给用户选择，不能把同一列配两次。
+                var mUsedA = {}, mUsedB = {};
+                [true, false].forEach(function (byName) {
+                        (oBase.columns || []).forEach(function (ca, ia) {
+                                if (mNumA[ia] || mUsedA[ia]) { return; }
+                                var key = normLabel(byName ? ca.name : lab(ca, ia));
+                                var matches = [];
+                                (oOther.columns || []).forEach(function (cb, ib) {
+                                        if (key && !mNumB[ib] && !mUsedB[ib] && normLabel(byName ? cb.name : lab(cb, ib)) === key) {
+                                                matches.push(ib);
+                                        }
+                                });
+                                if (matches.length !== 1) { return; }
+                                mUsedA[ia] = mUsedB[matches[0]] = true;
+                                aOut.push({ a: ia, b: matches[0] });
                         });
                 });
-                return aOut;
+                return aOut.sort(function (a, b) { return a.a - b.a; });
         }
 
         function sameShape(aDs) {
                 var sig = function (d) {
-                        return (d.columns || []).map(function (c, i) { return normLabel(lab(c, i)); }).sort().join("|");
+                        return JSON.stringify((d.columns || []).map(function (c, i) { return normLabel(lab(c, i)); }).sort());
                 };
                 return aDs.length > 1 && aDs.every(function (d) { return sig(d) === sig(aDs[0]); });
         }
@@ -82,30 +110,49 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
                 return bJoin ? "join" : "side";
         }
 
+        // 结果落库按技术名生成行对象。保留不同标题的同名字段，避免后一个覆盖前一个。
+        function uniqueName(aCols, sName) {
+                var s = sName, i = 1;
+                while (aCols.some(function (c) { return normLabel(c.name) === normLabel(s); })) {
+                        s = sName + "_" + (++i);
+                }
+                return s;
+        }
+
         function append(aDs, aNames) {
                 var aCols = [{ name: "_SRC", label: SRC_LABEL, numeric: false }];
-                var mIdx = {};
+                var mIdx = Object.create(null), repeated = Object.create(null);
                 aDs.forEach(function (d) {
+                        var seen = Object.create(null);
                         (d.columns || []).forEach(function (c, i) {
                                 var k = normLabel(lab(c, i));
-                                if (mIdx[k] === undefined) {
-                                        mIdx[k] = aCols.length;
-                                        aCols.push({ name: c.name || ("C" + aCols.length), label: lab(c, i), numeric: c.numeric === true ? true : undefined });
-                                } else if (c.numeric !== true) {
-                                        aCols[mIdx[k]].numeric = undefined;
-                                }
+                                if (seen[k]) { repeated[k] = true; }
+                                seen[k] = true;
                         });
                 });
                 var aRows = [];
-                aDs.forEach(function (d, k) {
-                        var aMap = (d.columns || []).map(function (c, i) { return mIdx[normLabel(lab(c, i))]; });
+                aDs.forEach(function (d, source) {
+                        var mNum = measures(d);
+                        var aMap = (d.columns || []).map(function (c, i) {
+                                var label = lab(c, i), key = normLabel(label);
+                                var name = c.name || ("C" + (i + 1));
+                                var k = JSON.stringify([key, repeated[key] ? normLabel(name) : ""]);
+                                if (mIdx[k] === undefined) {
+                                        mIdx[k] = aCols.length;
+                                        aCols.push({ name: uniqueName(aCols, name), label: repeated[key] ? label + "·" + name : label, numeric: !!mNum[i] });
+                                } else if (!mNum[i]) {
+                                        aCols[mIdx[k]].numeric = false;
+                                }
+                                return mIdx[k];
+                        });
                         (d.rows || []).forEach(function (r) {
                                 var aRow = aCols.map(function () { return ""; });
-                                aRow[0] = aNames[k] || d.name || "";
+                                aRow[0] = aNames[source] || d.name || "";
                                 aMap.forEach(function (iTo, iFrom) { aRow[iTo] = r[iFrom] === null || r[iFrom] === undefined ? "" : r[iFrom]; });
                                 aRows.push(aRow);
                         });
                 });
+                aRows.forEach(function (r) { while (r.length < aCols.length) { r.push(""); } });
                 return {
                         name: aNames.join(" + "), status: "OK", columns: aCols, rows: aRows,
                         total: aRows.length, truncated: anyTruncated(aDs),
@@ -121,24 +168,34 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
          */
         function join(aDs, aNames, aKeys, bInner) {
                 var oBase = aDs[0];
+                var baseNum = measures(oBase);
                 var aCols = (oBase.columns || []).map(function (c, i) {
-                        return { name: c.name, label: lab(c, i), numeric: c.numeric === true ? true : undefined };
+                        return { name: c.name, label: lab(c, i), numeric: !!baseNum[i] };
                 });
                 var mUsed = {};
                 aCols.forEach(function (c) { mUsed[normLabel(c.label)] = true; });
-                var aParts = [], aSkip = [], aAgg = [];
+                var aParts = [], aSkip = [], aAgg = [], sError = "";
+                function keyOf(r, pairs, side) {
+                        var parts = pairs.map(function (q) { return normKey(r[q[side]]); });
+                        return parts.indexOf("") < 0 ? JSON.stringify(parts) : "";
+                }
                 aDs.slice(1).forEach(function (d, j) {
                         var k = j + 1;
+                        var mKeyA = {}, mKeyB = {};
                         var aK = (aKeys[k] || []).filter(function (p) {
-                                return p && p.a >= 0 && p.b >= 0 && p.a < aCols.length && p.b < (d.columns || []).length;
+                                if (!p || !oBase.columns[p.a] || !d.columns[p.b] || mKeyA[p.a] || mKeyB[p.b]) {
+                                        sError = "「" + aNames[k] + "」的关联列不存在或重复，请重新选择。";
+                                        return false;
+                                }
+                                mKeyA[p.a] = mKeyB[p.b] = true;
+                                aCols[p.a].numeric = false;
+                                return true;
                         });
                         if (!aK.length) {
                                 aSkip.push(aNames[k]);
                                 return;
                         }
-                        var mKeyB = {};
-                        aK.forEach(function (p) { mKeyB[p.b] = true; });
-                        var mNum = numericCols(d);
+                        var mNum = measures(d);
                         var aTake = [];
                         (d.columns || []).forEach(function (c, i) {
                                 if (mKeyB[i]) { return; }
@@ -148,45 +205,63 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
                                 }
                                 mUsed[normLabel(sLab)] = true;
                                 aTake.push(i);
-                                aCols.push({ name: (c.name || "C" + i) + "_" + k, label: sLab, numeric: mNum[i] ? true : undefined });
+                                aCols.push({ name: uniqueName(aCols, (c.name || "C" + i) + "_" + k), label: sLab, numeric: !!mNum[i] });
                         });
                         var mGroup = {}, bMulti = false;
                         (d.rows || []).forEach(function (r) {
-                                var sKey = aK.map(function (p) { return normKey(r[p.b]); }).join("\u0001");
+                                var sKey = keyOf(r, aK, "b");
+                                if (!sKey) { return; }
                                 var g = mGroup[sKey];
                                 if (!g) {
-                                        g = mGroup[sKey] = { n: 0, vals: aTake.map(function (i) { return mNum[i] ? 0 : ""; }) };
+                                        g = mGroup[sKey] = { n: 0, vals: aTake.map(function () { return ""; }) };
                                 }
                                 g.n++;
                                 if (g.n > 1) { bMulti = true; }
                                 aTake.forEach(function (i, t) {
                                         if (mNum[i]) {
                                                 var v = ChartRenderer.normNum(r[i]);
-                                                g.vals[t] += isNaN(v) ? 0 : v;
+                                                if (!isNaN(v)) {
+                                                        g.vals[t] = (g.vals[t] || 0) + v;
+                                                        g.hasNumber = true;
+                                                }
                                         } else if (g.vals[t] === "" && r[i] !== null && r[i] !== undefined) {
                                                 g.vals[t] = r[i];
+                                        } else if (r[i] != null && String(r[i]).trim() && String(g.vals[t]) !== String(r[i]) && unitColumn(d.columns[i])) {
+                                                g.mixed = true;
                                         }
                                 });
                         });
                         if (bMulti) { aAgg.push(aNames[k]); }
-                        aParts.push({ keys: aK, take: aTake, group: mGroup, num: mNum });
+                        aParts.push({ keys: aK, take: aTake, group: mGroup, name: aNames[k] });
                 });
                 var aRows = [], iMatched = 0;
                 (oBase.rows || []).forEach(function (r) {
-                        var aRow = r.slice(0, (oBase.columns || []).length);
-                        var bAll = true;
-                        aParts.forEach(function (p) {
-                                var g = p.group[p.keys.map(function (q) { return normKey(r[q.a]); }).join("\u0001")];
-                                if (!g) { bAll = false; }
+                        var aRow = oBase.columns.map(function (_, i) { return r[i] == null ? "" : r[i]; });
+                        var hits = aParts.map(function (p) { return p.group[keyOf(r, p.keys, "a")]; });
+                        var bAll = aParts.length > 0 && hits.every(Boolean);
+                        if (bAll) { iMatched++; }
+                        if (bInner && !bAll && aParts.length) { return; }
+                        aParts.forEach(function (p, j) {
+                                var g = hits[j];
+                                if (g && g.hasNumber && g.mixed) {
+                                        sError = "「" + p.name + "」同一关联值含不同单位或币种，请按单位或币种拆分后再汇总。";
+                                }
+                                if (g && g.hasNumber && g.used) {
+                                        sError = "主表多行匹配了「" + p.name + "」的同一组数值，合计会重复。请补充关联列，或先按相同维度汇总。";
+                                }
+                                if (g) { g.used = true; }
                                 p.take.forEach(function (i, t) {
                                         var v = g ? g.vals[t] : "";
-                                        aRow.push(typeof v === "number" ? Math.round(v * 1000) / 1000 : v);
+                                        aRow.push(typeof v === "number" && g.n > 1 ? Number(v.toPrecision(15)) : v);
                                 });
                         });
-                        if (bAll) { iMatched++; }
-                        if (!bInner || bAll) { aRows.push(aRow); }
+                        aRows.push(aRow);
                 });
-                var aNote = ["以「" + aNames[0] + "」为主表，" + (oBase.rows || []).length + " 行里有 " + iMatched + " 行在其他表都对上了"];
+                if (sError) {
+                        return { status: "ERROR", error: sError, columns: aCols, rows: [], total: 0, matched: 0 };
+                }
+                var nBase = (oBase.rows || []).length;
+                var aNote = ["以「" + aNames[0] + "」为主表，共 " + nBase + " 行，匹配 " + iMatched + " 行，未匹配 " + (nBase - iMatched) + " 行。空关联值不匹配"];
                 if (aAgg.length) { aNote.push(aAgg.join("、") + " 同一关联值有多行，已先汇总（数值求和）"); }
                 if (aSkip.length) { aNote.push(aSkip.join("、") + " 没选关联列，未参与"); }
                 return {
@@ -307,7 +382,7 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
                 var mG = {}, aG = [];
                 (oDs.rows || []).forEach(function (r) {
                         var aKey = (aBy || []).map(function (i) { return String(r[i] === null || r[i] === undefined ? "" : r[i]).trim(); });
-                        var sK = aKey.join("\u0001");
+                        var sK = JSON.stringify(aKey);
                         var g = mG[sK];
                         if (!g) {
                                 g = mG[sK] = { key: aKey, n: 0, sums: aM.map(function () { return 0; }) };
@@ -339,7 +414,7 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
         }
 
         /**
-         * 代表性明细：按第一个数值列取最大、最小各 iEdge 行；总行数 ≤ iAll 时直接给全部。
+         * 代表性明细：按取值最多的主要数值列取最大、最小各 iEdge 行；总行数 ≤ iAll 时直接给全部。
          * @returns {{all: boolean, by: string, top: Array[], bottom: Array[], rows: Array[]}}
          */
         function edgeRows(oDs, iEdge, iAll) {
@@ -347,9 +422,18 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
                 if (aRows.length <= (iAll || 200)) {
                         return { all: true, by: "", top: [], bottom: [], rows: aRows.slice() };
                 }
-                var mNum = numericCols(oDs);
-                var ci = -1;
-                (oDs.columns || []).some(function (c, i) { if (mNum[i]) { ci = i; return true; } return false; });
+                var mNum = measures(oDs);
+                var ci = -1, nBest = -1;
+                (oDs.columns || []).forEach(function (c, i) {
+                        if (!mNum[i]) { return; }
+                        var m = {}, n = 0;
+                        aRows.some(function (r) {
+                                var k = String(r[i] === null || r[i] === undefined ? "" : r[i]).trim();
+                                if (k && !m[k]) { m[k] = true; n++; }
+                                return n > 1000;
+                        });
+                        if (n > nBest) { nBest = n; ci = i; }
+                });
                 if (ci < 0) {
                         return { all: false, by: "", top: aRows.slice(0, iEdge * 2), bottom: [], rows: [] };
                 }
@@ -380,9 +464,9 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
                         return append(aDs, aNames);
                 }
                 var aKeys = (oSpec.keys || []).map(function (aK, k) {
-                        return k === 0 ? [] : (aK || []).map(function (p) {
+                        return k === 0 || !aDs[k] ? [] : (aK || []).map(function (p) {
                                 return { a: idx(aDs[0], p.a), b: idx(aDs[k], p.b) };
-                        }).filter(function (p) { return p.a >= 0 && p.b >= 0; });
+                        });
                 });
                 return join(aDs, aNames, aKeys, !!oSpec.inner);
         }
@@ -398,6 +482,7 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
         return {
                 SRC_LABEL: SRC_LABEL,
                 normKey: normKey,
+                isNonMeasure: isNonMeasure,
                 suggestKeys: suggestKeys,
                 suggestMode: suggestMode,
                 append: append,

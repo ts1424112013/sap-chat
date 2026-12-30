@@ -436,114 +436,139 @@ async function test(name, fn) { await fn(); passed++; console.log('  ✅ ' + nam
   function comboController() {
     const c = controller();
     activate(c, 'SOURCE');
-    c._aAllSessions = [];
-    c._applyWorkspaceChrome = c._applySessionFilter = c._syncSessionHighlight = c._cbxChanged = c._cbxRender = () => {};
-    c.byId = () => null;
-    c._cbx().items = [
-      { id: 'A', name: '库存', art: 'A', st: 'ok' },
-      { id: 'B', name: '工单', art: 'B', st: 'ok' }
-    ];
-    c._cbxResult = () => ({ mode: 'append', items: c._cbx().items });
-    return c;
-  }
-  const comboResult = { ...result, artifactId: 'COMBO-ART', comboId: 'COMBO-ID', label: '库存和工单', mode: 'APPEND' };
-
-  await test('组合分析首轮由用户编辑并发送，切走再回来恢复草稿和聚焦结果', async () => {
-    const c = comboController(), requests = [], sends = [];
-    c.models.chat.setProperty('/input', '原会话的草稿');
-    c._executeSend = args => sends.push(args);
+    c.models.chat.setProperty('/currentSession', { id: 'SOURCE', mode: 'AGENT', agentType: 'AUTO', status: 'IDLE' });
+    c.models.chat.setProperty('/currentModel', 'M1');
+    c._aAllSessions = [{ SessionId: 'SOURCE', Title: '库存核对', Mode: 'AGENT' }];
+    c._applyWorkspaceChrome = c._applySessionFilter = c._syncSessionHighlight = c._cbxRender = () => {};
     c._skillSendReady = () => true;
     c._skillModel = () => new Model({});
     c._flySendPlane = () => {};
-    service.comboCreate = p => { requests.push(p); return Promise.resolve(comboResult); };
-    service.getSessions = () => Promise.resolve([]);
-
-    await c._cbxPrepare();
-    assert.equal(requests.length, 1);
-    const sid = requests[0].sessionId;
-    assert.equal(sends.length, 0);
-    assert.equal(c.models.chat.getProperty('/currentSession/id'), sid);
-    assert.match(c.models.chat.getProperty('/input'), /^请分析这份组合数据/);
-    assert.equal(c.models.chat.getProperty('/messages').length, 1);
-    assert.equal(c._mFocusArt[sid], 'COMBO-ART');
-    const edited = '比较两份报表，只列要复核的差异';
-    c.models.chat.setProperty('/input', edited);
-    activate(c, 'SOURCE');
-    assert.equal(c.models.chat.getProperty('/input'), '原会话的草稿');
-    c._refreshSessions();
-    await flush();
-    assert.ok(c._findSession(sid), '后端还没有聊天记录时仍能从会话列表打开');
-    activate(c, sid);
-    assert.equal(c.models.chat.getProperty('/input'), edited);
-    c.onSend();
-    assert.equal(sends.length, 1);
-    assert.equal(sends[0].question, edited);
-    assert.equal(sends[0].mode, 'AGENT');
-    assert.equal(c._mFocusArt[sid], 'COMBO-ART');
-  });
-
-  await test('组合结果在其他会话中准备好时，等用户打开草稿再切换', async () => {
-    const c = comboController(), pending = deferred();
-    service.comboCreate = () => pending.promise;
-    c._executeSend = () => assert.fail('准备或打开草稿都不应调用模型');
-    const prepare = c._cbxPrepare();
-    activate(c, 'OTHER');
-    c.models.chat.setProperty('/input', '另一个会话的草稿');
-    pending.resolve(comboResult);
-    await prepare;
-    assert.equal(c.models.chat.getProperty('/currentSession/id'), 'OTHER');
-    assert.equal(c.models.chat.getProperty('/input'), '另一个会话的草稿');
-    assert.ok(c._cbx().prepared);
-    c._cbxEditDraft();
-    assert.equal(c._cbx().prepared, null);
-    assert.match(c.models.chat.getProperty('/input'), /^请分析这份组合数据/);
-  });
-
-  await test('组合分析面板内可直接编辑提问草稿，多会话切换不串草稿，改动配置自动作废旧就绪态', async () => {
-    const c = comboController();
-    const dsA = { columns: [{ name: 'MATNR', label: '物料' }, { name: 'WERKS', label: '工厂' }], rows: [['M1', '1000']] };
-    const dsB = { columns: [{ name: 'MATNR', label: '物料' }], rows: [['M1']] };
-    const dsC = { columns: [{ name: 'WERKS', label: '工厂' }], rows: [['1000']] };
-    c._cbx().items = [
-      { id: 'A', name: '库存', art: 'A', st: 'ok', ds: dsA },
-      { id: 'B', name: '工单', art: 'B', st: 'ok', ds: dsB },
-      { id: 'C', name: '采购', art: 'C', st: 'ok', ds: dsC }
-    ];
-    c._cbx().keys = { B: [{ a: 0, b: 0 }], C: [{ a: 1, b: 0 }] };
-    c._cbxResult = () => ({ mode: 'join', ds: dsA, items: c._cbx().items });
+    c._syncModelList = () => {};
+    c._rrRememberResult = () => {};
+    c.byId = () => null;
     c._bCbxModel = true;
-    c._cbx().confirm = true;
-    const html = c._cbxSendHtml(c._cbxResult());
-    assert.ok(html.includes('data-cin="draft"'));
-    assert.ok(html.includes('按 物料、工厂 对上'), '多表关联列标题全部带入默认草稿');
+    return c;
+  }
+  const ds1 = { name: 'ZMM01 工厂库存', columns: [{ name: 'MATNR', label: '物料' }, { name: 'QTY', label: '数量' }], rows: [['M1', '10']], total: 100 };
+  const ds2 = { name: 'ZM001 未清采购', columns: [{ name: 'MATNR', label: '物料' }, { name: 'PO', label: '采购量' }], rows: [['M1', '5']], total: 50 };
+  const bundleResult = {
+    artifactId: 'COMBO-BUNDLE-ART', comboId: 'COMBO-1', label: '多报表分析：ZMM01 工厂库存 + ZM001 未清采购',
+    mode: 'SIDE', schemaJson: '{"columns":[]}', rowsJson: '[]', rowCount: 150, truncated: '',
+    sourcesJson: JSON.stringify([
+      { artifactId: 'ART1', type: 'REPORT_RESULT', name: 'ZMM01 工厂库存', sessionId: 'SOURCE', stored: 100, total: 100 },
+      { artifactId: 'ART2', type: 'FIORI_RESULT', name: 'ZM001 未清采购', sessionId: 'OTHER', stored: 50, total: 50 }
+    ]),
+    summaryJson: JSON.stringify({
+      mode: 'SIDE', version: '3.0', sources: 2, totalRows: 150, sampleAll: false,
+      perSource: [{ artifactId: 'ART1', name: 'ZMM01 工厂库存' }, { artifactId: 'ART2', name: 'ZM001 未清采购' }],
+      note: '首轮仅传概况与样例，模型可按需查阅单表全量或后台核对'
+    })
+  };
 
-    c._cbx().draft = '重点核对 1000 工厂的缺料工单';
-    c._cbx().draftEdited = true;
-    service.comboCreate = () => Promise.resolve(comboResult);
-    await c._cbxPrepare();
-    const comboSid = c.models.chat.getProperty('/currentSession/id');
-    assert.equal(c.models.chat.getProperty('/input'), '重点核对 1000 工厂的缺料工单');
+  await test('V3.0 勾选与移出：只收正式报表，重复点击移出，非正式/未开放 Fiori 拒绝', () => {
+    const c = comboController();
+    const r1 = { localResult: true, artifactId: 'ART1', analysis: { datasets: [ds1] } };
+    const r2 = { localResult: true, artifactId: 'ART2', fiori: { artifactId: 'ART2', sessionId: 'OTHER', analyzable: true, state: 'locked' }, analysis: { datasets: [ds2] } };
+    const rBadFiori = { localResult: true, artifactId: 'ART3', fiori: { artifactId: 'ART3', analyzable: false }, analysis: { datasets: [ds2] } };
+    const rSql = { localResult: false, analysis: { datasets: [ds1] } };
 
-    // 普通会话 S1 → 普通会话 S2 → 组合会话 → 切回 S1，草稿不会串到 S2 或丢失
-    activate(c, 'S1');
-    c.models.chat.setProperty('/input', 'S1 未发出的草稿');
-    activate(c, 'S2');
-    assert.equal(c.models.chat.getProperty('/input'), '');
-    activate(c, comboSid);
-    assert.equal(c.models.chat.getProperty('/input'), '重点核对 1000 工厂的缺料工单');
-    activate(c, 'S1');
-    assert.equal(c.models.chat.getProperty('/input'), 'S1 未发出的草稿');
-    activate(c, 'S2');
-    assert.equal(c.models.chat.getProperty('/input'), '');
+    c._cbxAddFromEntry(rSql, ds1, 0);
+    c._cbxAddFromEntry(rBadFiori, ds2, 0);
+    assert.equal(c._cbx().items.length, 0);
 
-    // prepared 等待期间若改组合方式或点清空，旧 prepared 自动失效
-    c._cbx().prepared = { sessionId: 'OLD', result: comboResult, spec: { mode: 'JOIN', sources: [] }, draft: '旧草稿' };
-    c._cbxAction({ getAttribute: k => k === 'data-cact' ? 'mode' : 'append' });
-    assert.equal(c._cbx().prepared, null);
-    c._cbx().prepared = { sessionId: 'OLD2', result: comboResult, spec: { mode: 'JOIN', sources: [] }, draft: '旧草稿' };
-    c._cbxAction({ getAttribute: k => k === 'data-cact' ? 'clear' : '' });
-    assert.equal(c._cbx().prepared, null);
-    assert.equal(c._cbx().confirm, false);
+    c._cbxAddFromEntry(r1, ds1, 0);
+    c._cbxAddFromEntry(r2, ds2, 0);
+    assert.equal(c._cbx().items.length, 2);
+    assert.ok(c._cbxHasArt('ART1') && c._cbxHasArt('ART2'));
+    const strip = c._cbxStripHtml();
+    assert.ok(strip.includes('ZMM01 工厂库存') && strip.includes('ZM001 未清采购') && strip.includes('cbxQuickChip') && strip.includes('cbxCross'));
+
+    // 重复点击同一份 → 移出
+    c._cbxAddFromEntry(r1, ds1, 0);
+    assert.equal(c._cbx().items.length, 1);
+    assert.ok(!c._cbxHasArt('ART1'));
+  });
+
+  await test('V3.0 默认留在当前 Agent 会话：附带 2 份报表发送直接建 SIDE 轻名片包并立即发问', async () => {
+    const c = comboController(), requests = [], sends = [];
+    c._executeSend = args => sends.push(args);
+    service.comboCreate = p => { requests.push(p); return Promise.resolve(bundleResult); };
+
+    c._cbx().items = [
+      { id: 'x1', art: 'ART1', type: 'REPORT_RESULT', name: 'ZMM01 工厂库存', sid: 'SOURCE', rows: 10, total: 100 },
+      { id: 'x2', art: 'ART2', type: 'FIORI_RESULT', name: 'ZM001 未清采购', sid: 'OTHER', rows: 5, total: 50 }
+    ];
+    c.models.chat.setProperty('/input', '帮我对比这两份报表的缺口');
+    c.onSend();
+    await flush();
+
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].sessionId, 'SOURCE', '默认留在当前 Agent 会话，不强跳新会话');
+    const spec = JSON.parse(requests[0].specJson || JSON.stringify(requests[0].spec));
+    assert.equal(spec.mode, 'SIDE');
+    assert.equal(spec.sources.length, 2);
+    assert.equal(c._cbx().items.length, 0, '发送后自动清空附件条');
+    assert.equal(c._mFocusArt.SOURCE, 'COMBO-BUNDLE-ART');
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].question, '帮我对比这两份报表的缺口');
+    assert.ok(sends[0].meta.includes('已附带 2 份报表'));
+    const msgs = c.models.chat.getProperty('/messages');
+    assert.equal(msgs.length, 1);
+    assert.ok(msgs[0].combo && msgs[0].combo.bundle === true && !msgs[0].analysis, 'V3.0 轻名片包插入紧凑来源卡，不画空表格');
+  });
+
+  await test('V3.0 可选新会话 + 失败时保留已选报表与输入草稿供重试', async () => {
+    const c = comboController(), requests = [], sends = [];
+    c._executeSend = args => sends.push(args);
+    c._cbx().items = [
+      { id: 'x1', art: 'ART1', type: 'REPORT_RESULT', name: '表A', sid: 'SOURCE', rows: 10, total: 10 },
+      { id: 'x2', art: 'ART2', type: 'REPORT_RESULT', name: '表B', sid: 'OTHER', rows: 5, total: 5 }
+    ];
+    c._cbx().newSession = true;
+    c.models.chat.setProperty('/input', '比较两表差异');
+
+    // 先模拟后端报错 → 保留已选与草稿，不发模型请求
+    service.comboCreate = () => Promise.reject(new Error('来源结果已过期'));
+    c.onSend();
+    await flush();
+    assert.equal(sends.length, 0);
+    assert.equal(c._cbx().items.length, 2);
+    assert.equal(c._cbx().sendErr, '来源结果已过期');
+    assert.equal(c.models.chat.getProperty('/input'), '比较两表差异');
+
+    // 重试成功 → 切到新会话并发送
+    service.comboCreate = p => { requests.push(p); return Promise.resolve(bundleResult); };
+    c.onSend();
+    await flush();
+    assert.equal(requests.length, 1);
+    assert.notEqual(requests[0].sessionId, 'SOURCE');
+    assert.equal(c.models.chat.getProperty('/currentSession/id'), requests[0].sessionId);
+    assert.equal(sends.length, 1);
+    assert.equal(c._cbx().items.length, 0);
+  });
+
+  await test('V3.0 单份附件规则与报表接力快捷加入', async () => {
+    const c = comboController(), sends = [];
+    c._executeSend = args => sends.push(args);
+
+    // 单份跨会话报表 → 拦截并保留
+    c._cbx().items = [{ id: 'x1', art: 'ART2', type: 'REPORT_RESULT', name: '跨会话表', sid: 'OTHER', rows: 5, total: 5 }];
+    c.models.chat.setProperty('/input', '看这份表');
+    c.onSend();
+    assert.equal(sends.length, 0);
+    assert.equal(c._cbx().items.length, 1);
+
+    // 单份本会话报表 → 转为单表聚焦并正常发送
+    c._cbx().items = [{ id: 'x1', art: 'ART1', type: 'REPORT_RESULT', name: '本会话表', sid: 'SOURCE', rows: 5, total: 5 }];
+    c.onSend();
+    assert.equal(c._cbx().items.length, 0);
+    assert.equal(c._mFocusArt.SOURCE, 'ART1');
+    assert.equal(sends.length, 1);
+
+    // 报表接力：把来源报表和当前报表一起放进附件条
+    service.getReportResult = () => Promise.resolve({ artifactId: 'ART1', label: 'ZMM01', schemaJson: '{"columns":[{"name":"MATNR","label":"物料"}]}', rowsJson: '[["M1"]]', rowCount: 1 });
+    await c._cbxRelayJoin({ artifactId: 'ART2', runId: 'RUN2', relay: { srcArt: 'ART1', srcShort: '0050569C', srcCol: '物料', srcLabel: 'ZMM01', srcRun: 'RUN1' }, analysis: { datasets: [ds2] } });
+    assert.equal(c._cbx().items.map(x => x.art).join(','), 'ART1,ART2');
   });
 
   await test('504 重连链接：有进度时继续，范围检查超时重发原问题，旧消息和忙碌中不提交', () => {
@@ -568,6 +593,7 @@ async function test(name, fn) { await fn(); passed++; console.log('  ✅ ' + nam
     click(timeout);
     assert.deepEqual(calls.map(x => [x.question, x.keepInput]), [['继续', true], ['按原条件查数', true]]);
     assert.equal(c._modelReconnectFor('assistant', 'SAP 错误说明中举例 HTTP 504'), '');
+    assert.equal(c._modelReconnectFor('assistant', '（未完成：浏览器等待模型响应超时，请在原会话发「继续」。）'), 'resume');
   });
 
   console.log(`\n━━ 结果：${passed} 通过，0 失败`);
