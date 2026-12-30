@@ -70,10 +70,9 @@ function handleReportIntent(route, sessionId, user) {
     };
   }
   const params = reportStore.getParams(def.report_id, def.config_version);
-  const required = params.filter(p => p.required);
-  const needs = required.length > 0;
+  const needs = params.length > 0;
   const pending = params.map(p => ({
-    param_id: p.param_id, label: p.label, required: p.required === true,
+    param_id: p.param_id, label: p.label, help_text: p.help_text || undefined, required: p.required === true,
     data_type: p.data_type, multi_value: p.multi_value === true, range_allowed: p.range_allowed === true
   }));
   const task = pick.task_id ? taskStore.getOwned(pick.task_id, sessionId, user) : null;
@@ -81,16 +80,12 @@ function handleReportIntent(route, sessionId, user) {
     taskStore.updateStatus(task.task_id, task.current_version, 'WAITING_INPUT', '', user);
     task.pending_json = JSON.stringify(pending);
   }
-  const lines = params.map(p =>
-    `- ${p.label}(${p.required ? '必填' : '可选'}${p.multi_value ? ', 多值' : ''}${p.range_allowed ? ', 范围' : ''})`).join('\n');
+  const hint = !params.length ? '暂未登记参数。'
+    : reportStore.execEnabled && def.exec_enabled ? '请在下方核对参数后提交。' : '暂未开放执行，只能查看参数和已有结果。';
   return {
     TaskId: pick.task_id, TaskModule: 'REPORT',
     TaskStatus: needs ? 'WAITING_INPUT' : (task ? task.status : 'OPEN'),
-    Answer: `【报表 ${def.report_name}】(${def.tcode} / ${def.report_id})\n${def.description}\n\n`
-      + (needs ? `【需要填写参数】(在任务卡表单中填写后提交执行; 聊天内不会直接提交作业)\n${lines}\n` : '')
-      + (reportStore.execEnabled
-        ? '\n(报表执行能力已开启: 参数确认后可通过任务卡提交后台运行。)'
-        : '\n(报表执行能力当前关闭(REPORT_EXEC_ENABLED), 只能查看参数与已有结果。)'),
+    Answer: `【${def.report_name || def.tcode}】${hint}`,
     NeedsInput: needs ? 'X' : '',
     PendingParamsJson: JSON.stringify(pending)
   };

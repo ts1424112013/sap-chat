@@ -37,7 +37,7 @@ function memStore() {
   const m = {};
   return { getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); }, removeItem: (k) => { delete m[k]; } };
 }
-const fakeWindow = { sessionStorage: memStore(), localStorage: memStore(), setTimeout, clearTimeout };
+const fakeWindow = { sessionStorage: memStore(), localStorage: memStore(), location: { origin: 'http://localhost' }, setTimeout, clearTimeout };
 
 let fetchLog = [];
 let fetchQueue = [];
@@ -353,6 +353,9 @@ async function rejects(name, promise, re) {
       d12.PARAMS.filter((p) => p.SEL_KIND === 'R').every((p) => p.DATA_TYPE === 'ENUM' && JSON.parse(p.ENUM_JSON).length === 3 && !!p.DEFAULT_VALUE));
     const t12 = await svc._mockReportAgent({ sessionId: 'S12', question: '执行 zdpsd012' });
     const pj = JSON.parse(t12.pendingParamsJson);
+    const helped = d12.PARAMS.find(p => p.HELP_TEXT);
+    check('字段帮助随参数卡下发，正文不再复述', helped && !t12.answer.includes(helped.HELP_TEXT) &&
+      pj.params.some(p => p.param_id === helped.PARAM_ID && p.help_text === helped.HELP_TEXT), t12.answer);
     check('演示 Agent「执行 ZDPSD012」→ 参数卡：只带类型（单选组 ENUM、复选框 BOOL），不带选项和默认值（前端补）', t12.needsInput === true && t12.taskModule === 'REPORT' && pj.report_id === 'ZDPSD012' &&
       pj.params.filter((p) => p.data_type === 'ENUM').length === 2 && pj.params.filter((p) => p.data_type === 'BOOL').length === 2 && pj.params.every((p) => p.enum_json === undefined));
     check('演示 Agent：不是「执行 X」的问题交回通用演示（返回 null）', svc._mockReportAgent({ sessionId: 'S12', question: '统计一下出货' }) === null);
@@ -491,7 +494,32 @@ async function rejects(name, promise, re) {
   // 20261027（10.27 记录 #04）：复选框按原选择屏的块分组（GROUP_LABEL）
   const d59 = r.defs.filter((d) => d.TCODE === 'ZDPPP059')[0];
   const t59 = await svc._mockReportAgent({ question: '执行 ZDPPP059', sessionId: 'S59' });
-  const m59 = AskCard.mergeParamDefs(JSON.parse(t59.pendingParamsJson).params, d59.PARAMS, {});
+  const p59 = JSON.parse(t59.pendingParamsJson);
+  check('ZDPPP059 正文仅保留报表名和操作提示，所有字段只在卡里展示',
+    t59.answer === '【' + d59.NAME + '】请在下方核对参数后提交。（演示模式，不会提交后台作业）' &&
+    t59.needsInput && p59.report_id === d59.REPORT_ID && p59.tcode === d59.TCODE &&
+    p59.params.map(p => p.param_id).join() === d59.PARAMS.map(p => p.PARAM_ID).join(), t59.answer);
+  check('ZDPPP059 工厂仍为必填多值，创建日期仍为必填范围，工单号码仍为选填',
+    p59.params.some(p => p.param_id === 'S_WERKS' && p.required && p.multi_value) &&
+    p59.params.some(p => p.param_id === 'S_ERDAT' && p.required && p.range_allowed) &&
+    p59.params.some(p => p.param_id === 'S_AUFNR' && !p.required && p.multi_value));
+  const client59 = load('zai/chat/service/BrowserAgentMock').createClient({
+    scene: 'REPORT', sessionId: 'S59B', mock: { reportDefs: () => svc.getReportCatalog() }
+  });
+  await client59.startRun({ question: '执行 ZDPPP059' });
+  const direct59 = await client59.execTool({ tool: 'open_report', args: { tcode: 'ZDPPP059' } });
+  check('直连演示打开 ZDPPP059 与普通模式的短提示和参数定义一致', direct59.ok && direct59.card &&
+    direct59.card.answer === t59.answer && direct59.card.pendingParamsJson === t59.pendingParamsJson);
+  const relay59 = await svc._mockReportAgent({ question: '把上面这些值带入 ZDPPP059', sessionId: 'S59R' });
+  const from59 = JSON.parse(relay59.pendingParamsJson);
+  check('报表接力保留来源和数量，带入的具体值只在卡里，提交提示只出现一次',
+    /带入 37 个值/.test(relay59.answer) && /沿用上次的 1 项条件/.test(relay59.answer) &&
+    (relay59.answer.match(/核对参数后提交/g) || []).length === 1 && from59.values.S_AUFNR.split(',').length === 37 &&
+    from59.prefill.S_WERKS.carried && from59.values.S_WERKS === 'HHZZ' &&
+    !relay59.answer.includes(from59.values.S_WERKS) && !relay59.answer.includes(from59.values.S_AUFNR.split(',')[0]), relay59.answer);
+  const tOff = await svc._mockReportAgent({ question: '执行 ZDPSD010', sessionId: 'SOFF' });
+  check('未开放执行的报表不引导提交', !tOff.needsInput && /暂未开放执行/.test(tOff.answer) && !/提交/.test(tOff.answer), tOff.answer);
+  const m59 = AskCard.mergeParamDefs(p59.params, d59.PARAMS, {});
   const g59 = AskCard.groupBools(AskCard.layoutParams(m59.params).bools);
   check('合并：块标题 GROUP_LABEL 带进参数（大写键也认）', m59.params.filter((p) => p.param_id === 'P_TECO')[0].group_label === '請選擇無需查詢的工單狀態');
   check('演示 ZDPPP059：13 个复选框分成 3 组，组名 = 原屏块标题，顺序与原屏一致', g59.map((g) => g.label + ':' + g.params.length).join('|') === '選取範圍:6|請選擇無需查詢的工單狀態:6|僅在JOB使用:1',

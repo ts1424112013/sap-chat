@@ -539,7 +539,7 @@ sap.ui.define([], function () {
 							var oPend = {
 								report_id: d.REPORT_ID, tcode: d.TCODE,
 								params: aP.map(function (x) {
-									return { param_id: x.PARAM_ID, label: x.DISPLAY_LABEL || x.PARAM_ID, required: !!x.REQUIRED,
+									return { param_id: x.PARAM_ID, label: x.DISPLAY_LABEL || x.PARAM_ID, help_text: x.HELP_TEXT || undefined, required: !!x.REQUIRED,
 										data_type: x.DATA_TYPE || "CHAR", multi_value: !!x.MULTI_VALUE, range_allowed: !!x.RANGE_ALLOWED };
 								})
 							};
@@ -548,8 +548,8 @@ sap.ui.define([], function () {
 								taskId: "RTASK" + String(o.sessionId || "").substring(0, 8),
 								taskModule: "REPORT", taskStatus: "WAITING_INPUT", needsInput: true,
 								pendingParamsJson: JSON.stringify(oPend),
-								answer: "【报表 " + d.NAME + "】(" + d.TCODE + " / " + d.REPORT_ID + ")\n" + (d.DESCRIPTION || "") +
-									"\n\n请在下面的参数卡里填写参数后提交（演示模式：不会提交后台作业）。"
+								answer: "【" + (d.REPORT_KIND === "FUNC" ? "函数 " : "") + (d.NAME || sTc) +
+									"】请在下方核对参数后提交。（演示模式，不会提交后台作业）"
 							} };
 						default:
 							return { ok: false, message: "演示后端没有这个工具：" + p.tool };

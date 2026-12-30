@@ -1253,6 +1253,21 @@ console.log('\n[21] 报表接力：REPORT_RELAY V1.0 / ROUTER V1.0.9 / REGISTRY 
     /IF lv_rl_done = abap_true AND lv_task_on = abap_true\./.test(aa) && /iv_pending = lv_rl_pending/.test(aa) &&
     /es_result-needs_input\s+= 'X'\./.test(aa) && /es_result-pending_params_json = lv_rl_pending\./.test(aa) &&
     aa.lastIndexOf('IF lv_rl_done = abap_true AND lv_task_on = abap_true.') > aa.lastIndexOf('es_result-artifact_refs_json = /ui2/cl_json=>serialize('));
+  {
+    const intro = agM.build_report_intro || '';
+    const loop = (intro.match(/LOOP AT lt_p INTO DATA\(ls_p\)\.([\s\S]*?)ENDLOOP\./) || [])[1] || '';
+    check('报表开卡：正文不按字段拼清单，卡片保留标签、说明、必填、多值和范围',
+      loop && !/ev_answer|lv_form|支持多值|支持范围/.test(loop) && !/【需要填写参数】|ls_def-description/.test(intro) &&
+      ['param_id', 'label', 'help_text', 'required', 'data_type', 'multi_value', 'range_allowed'].every(k => loop.includes('"' + k + '"')) &&
+      /ev_pending = lv_pj\./.test(intro) && /ev_needs\s+= abap_true\./.test(intro));
+    check('报表开卡：只有总开关和单张报表都允许执行才提示提交，未登记参数仍提示原因',
+      /IF lt_p IS INITIAL\.[\s\S]*?暂未登记参数[\s\S]*?RETURN\./.test(intro) &&
+      /exec_enabled\( \) = abap_true AND ls_def-exec_enabled = abap_true\.[\s\S]*?核对参数后提交[\s\S]*?ELSE\.[\s\S]*?暂未开放执行/.test(intro));
+    check('报表预填：值仍进卡片，正文只提醒没匹配的条件，接力说明不重复提示提交',
+      /"values":/.test(agM.chat_prefill) && /lt_skip[\s\S]*?未带入/.test(agM.chat_prefill) && !/lt_done/.test(agM.chat_prefill) &&
+      /lines\( lt_exp \)/.test(rlM.run) && /lines\( lt_carr \)/.test(rlM.run) &&
+      !/ev_note\s*=.*(核对参数卡后提交|concat_lines_of)/.test(rlM.run));
+  }
   check('build_report_intro：未登记时调 near_tcodes（只提示不替换）；near_tcodes 用 list_defs（已按授权过滤）、距离 ≤ 2、最多 3 个',
     /DATA\(lv_near\) = near_tcodes\( iv_tcode \)\./.test(agM.build_report_intro || '') && /你要找的是不是/.test(agM.build_report_intro || '') &&
     /zcl_ai_report_service=>list_defs\( \)/.test(agM.near_tcodes || '') && /iv_cap = 2/.test(agM.near_tcodes || '') &&

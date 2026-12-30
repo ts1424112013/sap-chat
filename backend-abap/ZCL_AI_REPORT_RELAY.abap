@@ -537,15 +537,16 @@ CLASS zcl_ai_report_relay IMPLEMENTATION.
       ev_note = |已从结果 { lv_short }「{ lv_lbl }」的「{ lv_scol }」列带入 { lines( lt_vals ) } 个值到参数「{ lv_tlbl }」|.
     ENDIF.
     IF lt_exp IS NOT INITIAL.
-      ev_note = |{ ev_note }; 并按条件预填: { concat_lines_of( table = lt_exp sep = `、` ) }|.
+      ev_note = |{ ev_note }，另预填 { lines( lt_exp ) } 项条件|.
     ENDIF.
     IF lt_carr IS NOT INITIAL.
-      ev_note = |{ ev_note }; 同名参数 { concat_lines_of( table = lt_carr sep = `、` ) } 沿用上一次运行的值|.
+      ev_note = |{ ev_note }，沿用上次的 { lines( lt_carr ) } 项条件|.
     ENDIF.
     IF lv_bad > 0.
-      ev_note = |{ ev_note }; { lv_bad } 个值含逗号或过长, 没有带入|.
+      ev_note = |{ ev_note }。有 { lv_bad } 个值含逗号或过长，未带入|.
     ENDIF.
-    ev_note = |{ ev_note }。请核对参数卡后提交。|.
+    " 提交提示由 build_report_intro 根据执行权限统一生成。
+    ev_note = |{ ev_note }。|.
     ev_label  = |报表接力: { lv_tc } 参数「{ lv_tlbl }」带入 { lines( lt_vals ) } 个值(来自 { lv_short }「{ lv_scol }」)|.
     ev_detail = ev_label.
 

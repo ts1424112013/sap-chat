@@ -3774,7 +3774,6 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
     DATA(lt_p) = zcl_ai_report_service=>get_params( iv_report_id      = ls_def-report_id
                                                     iv_config_version = ls_def-config_version ).
     DATA: lt_vj   TYPE string_table,
-          lt_done TYPE string_table,
           lt_skip TYPE string_table,
           ls_p    LIKE LINE OF lt_p,
           lv_hit  TYPE abap_bool.
@@ -3823,15 +3822,13 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
         lv_val = lv_val(4000).
       ENDIF.
       APPEND |"{ json_text( ls_p-param_id ) }":"{ json_text( lv_val ) }"| TO lt_vj.
-      APPEND |{ ls_p-display_label } = { COND string( WHEN strlen( lv_val ) > 60 THEN |{ substring( val = lv_val len = 60 ) }…| ELSE lv_val ) }|
-        TO lt_done.
     ENDLOOP.
+    " 已带入的值在参数卡里核对，正文只提示未匹配的条件。
     IF lt_vj IS NOT INITIAL.
       ev_extra = |"values":\{{ concat_lines_of( table = lt_vj sep = `,` ) }\}|.
-      ev_note  = |已按你的话预填: { concat_lines_of( table = lt_done sep = `、` ) }。请核对参数卡后提交。|.
     ENDIF.
     IF lt_skip IS NOT INITIAL.
-      ev_note = |{ ev_note }(没有带入: { concat_lines_of( table = lt_skip sep = `、` ) }, 这张报表没有这个参数)|.
+      ev_note = |这张报表没有「{ concat_lines_of( table = lt_skip sep = `、` ) }」，未带入。|.
     ENDIF.
 
   ENDMETHOD.
@@ -3879,46 +3876,33 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
                    iv_report_id = ls_def-report_id
                    iv_config_version = ls_def-config_version ).
 
-    " V15.13: 函数模块登记(REPORT_KIND = FUNC)的卡片标题写「函数」
+    " 参数卡已有事务码和字段说明，正文只保留名称和下一步。
+    DATA(lv_name) = COND string( WHEN ls_def-report_name IS NOT INITIAL THEN ls_def-report_name ELSE iv_tcode ).
     IF to_upper( ls_def-report_kind ) = 'FUNC'.
-      ev_answer =
-        |【函数 { ls_def-report_name }】(调用名 { ls_def-tcode } / 函数 { ls_def-progname })\n| &&
-        |{ ls_def-description }\n|.
+      ev_answer = |【函数 { lv_name }】|.
     ELSE.
-      ev_answer =
-        |【报表 { ls_def-report_name }】({ ls_def-tcode } / { ls_def-report_id })\n| &&
-        |{ ls_def-description }\n|.
+      ev_answer = |【{ lv_name }】|.
     ENDIF.
 
     IF lt_p IS INITIAL.
-      ev_answer = ev_answer &&
-        |\n该报表暂未登记参数, 请联系管理员补充参数定义后再试。|.
+      ev_answer = |{ ev_answer }暂未登记参数，请联系管理员补充后再试。|.
       ev_needs = abap_false.
       RETURN.
     ENDIF.
 
-    " 待填参数清单(必填标注; 多值/日期范围标注; 帮助文本透出)
-    DATA: lv_form TYPE string,
-          lv_pj   TYPE string.
+    DATA lv_pj TYPE string.
     " V15.0.1 20261008: pending 由纯数组升级为对象(带报表标识) ——
     " 任务卡提交 StartReportRun 需要 report_id, 纯数组前端拿不到
     lv_pj = '{"report_id":"' && ls_def-report_id &&
             '","tcode":"' && ls_def-tcode && '","params":['.
     DATA lv_first TYPE abap_bool VALUE abap_true.
     LOOP AT lt_p INTO DATA(ls_p).
-      DATA(lv_req) = COND string( WHEN ls_p-required = abap_true THEN '必填' ELSE '可选' ).
-      DATA(lv_kind) = COND string(
-        WHEN ls_p-multi_value = abap_true THEN ', 支持多值'
-        WHEN ls_p-range_allowed = abap_true THEN ', 支持范围'
-        ELSE '' ).
-      lv_form = |{ lv_form }- { ls_p-display_label }({ lv_req }{ lv_kind }| &&
-                COND string( WHEN ls_p-help_text IS NOT INITIAL
-                             THEN |, { ls_p-help_text }| ELSE `` ) && |)\n|.
       IF lv_first = abap_false.
         lv_pj = lv_pj && ','.
       ENDIF.
       lv_first = abap_false.
-      lv_pj = |{ lv_pj }\{"param_id":"{ ls_p-param_id }","label":"{ ls_p-display_label }",| &&
+      lv_pj = |{ lv_pj }\{"param_id":"{ json_text( ls_p-param_id ) }","label":"{ json_text( ls_p-display_label ) }",| &&
+              COND string( WHEN ls_p-help_text IS NOT INITIAL THEN |"help_text":"{ json_text( ls_p-help_text ) }",| ) &&
               |"required":{ COND string( WHEN ls_p-required = abap_true THEN 'true' ELSE 'false' ) },| &&
               |"data_type":"{ ls_p-data_type }",| &&
               |"multi_value":{ COND string( WHEN ls_p-multi_value = abap_true THEN 'true' ELSE 'false' ) },| &&
@@ -3926,18 +3910,13 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
     ENDLOOP.
     lv_pj = lv_pj && ']}'.
 
-    ev_answer =
-      |{ ev_answer }\n【需要填写参数】(在任务卡表单中填写后提交执行;\n| &&
-      |聊天内不会直接提交作业, 参数由服务端二次校验)\n{ lv_form }|.
-
     ev_pending = lv_pj.
     ev_needs   = abap_true.
 
-    " 执行开关状态如实透出(开着也不代表聊天内直接执行)
-    IF zcl_ai_report_service=>exec_enabled( ) = abap_true.
-      ev_answer = |{ ev_answer }\n(报表执行能力已开启: 参数确认后可通过任务卡提交后台运行。)|.
+    IF zcl_ai_report_service=>exec_enabled( ) = abap_true AND ls_def-exec_enabled = abap_true.
+      ev_answer = |{ ev_answer }请在下方核对参数后提交。|.
     ELSE.
-      ev_answer = |{ ev_answer }\n(报表执行能力当前关闭(REPORT_EXEC_ENABLED), 只能查看参数与已有结果。)|.
+      ev_answer = |{ ev_answer }暂未开放执行，只能查看参数和已有结果。|.
     ENDIF.
 
   ENDMETHOD.
@@ -4592,7 +4571,8 @@ CLASS zcl_ai_agent_service IMPLEMENTATION.
       lv_sys = |{ lv_sys }\n\n【报表】业务数据的问题(工单、库存、采购、出货、发料等)先看下面的已登记报表能不能回答 —— | &&
                |报表的口径和数据权限由 SAP 程序把关, 比自己写 SQL 可靠:\n| &&
                |1. 有一张明显合适: 先 get_report_parameters 看参数, 再调 open_report, 把用户话里已经给出的值(工厂、日期、料号、单号等)| &&
-               |按参数编号填进 params; 「今天 / 本月 / 上周」这类相对日期按今天 { sy-datum } 换算成 YYYYMMDD。用户在参数卡上核对后提交执行。\n| &&
+               |按参数编号填进 params; 「今天 / 本月 / 上周」这类相对日期按今天 { sy-datum } 换算成 YYYYMMDD。用户在参数卡上核对后提交执行。| &&
+               |开卡时直接调用工具，不要复述参数清单或预填值。用户明确询问参数时再解释。\n| &&
                |2. 有两三张都可能合适: 用 ask_user 让用户选, 每个选项写成「事务码 名称: 能看到什么」; 只有一张合适时不要问。\n| &&
                |3. 结果出来后, 先回答用户原来的问题(例如「今天开了 12 张工单」), 再说明数字来自哪张报表; 要统计时用 query_result 在全部行上算。\n| &&
                |4. 没有能回答的报表: 如实说明「没有对应的已登记报表」; 有查表 / SQL 工具时可以查表, 但要说明是直接查表、口径未与公司报表核对。\n| &&

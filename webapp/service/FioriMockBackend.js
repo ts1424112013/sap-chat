@@ -612,19 +612,17 @@ sap.ui.define([], function () {
                                 sAnswer = "你没有报表「" + oDef.NAME + "(" + oDef.TCODE + ")」的使用权限, 请联系管理员在用户管理里分配。";
                                 bCard = false;
                         } else {
-                                sAnswer = (oDef.REPORT_KIND === "FUNC"
-                                        ? "【函数 " + oDef.NAME + "】(调用名 " + oDef.TCODE + " / 函数 " + oDef.PROGNAME + ")\n"
-                                        : "【报表 " + oDef.NAME + "】(" + oDef.TCODE + " / " + oDef.REPORT_ID + ")\n") + (oDef.DESCRIPTION || "") + "\n\n" +
-                                        "【需要填写参数】(在任务卡表单中填写后提交执行; 聊天内不会直接提交作业, 参数由服务端二次校验)\n" +
-                                        aP.map(function (p) {
-                                                return "- " + (p.DISPLAY_LABEL || p.PARAM_ID) + "(" + (p.REQUIRED ? "必填" : "可选") +
-                                                        (p.MULTI_VALUE ? ", 支持多值" : p.RANGE_ALLOWED ? ", 支持范围" : "") + ")";
-                                        }).join("\n") + "\n\n(演示模式: 不会提交后台作业。)";
+                                sAnswer = "【" + (oDef.REPORT_KIND === "FUNC" ? "函数 " : "") + (oDef.NAME || sTc) + "】";
+                                if (bCard) {
+                                        sAnswer += "请在下方核对参数后提交。（演示模式，不会提交后台作业）";
+                                } else {
+                                        sAnswer += oDef.EXEC_ENABLED !== "X" ? "暂未开放执行。" : "暂未登记参数。";
+                                }
                         }
                         var oPend = bCard ? {
                                 report_id: oDef.REPORT_ID, tcode: oDef.TCODE,
                                 params: aP.map(function (p) {
-                                        return { param_id: p.PARAM_ID, label: p.DISPLAY_LABEL || p.PARAM_ID, required: !!p.REQUIRED,
+                                        return { param_id: p.PARAM_ID, label: p.DISPLAY_LABEL || p.PARAM_ID, help_text: p.HELP_TEXT || undefined, required: !!p.REQUIRED,
                                                 data_type: p.DATA_TYPE || "CHAR", multi_value: !!p.MULTI_VALUE, range_allowed: !!p.RANGE_ALLOWED };
                                 })
                         } : null;
@@ -644,8 +642,8 @@ sap.ui.define([], function () {
                                         oPend.prefill[oPlant.PARAM_ID] = { carried: true };
                                 }
                                 sAnswer += "\n\n已从结果 0050569C「成品可用庫存報表」的「鴻海料號」列带入 37 个值到参数「" +
-                                        (oRlP.DISPLAY_LABEL || oRlP.PARAM_ID) + "」" + (oPlant ? "; 同名参数 " + (oPlant.DISPLAY_LABEL || oPlant.PARAM_ID) + " 沿用上一次运行的值" : "") +
-                                        "。请核对参数卡后提交。（演示数据）";
+                                        (oRlP.DISPLAY_LABEL || oRlP.PARAM_ID) + "」" + (oPlant ? "，沿用上次的 1 项条件" : "") +
+                                        "。（演示数据）";
                         }
                         var sPending = oPend ? JSON.stringify(oPend) : "";
                         return new Promise(function (fnResolve) {
