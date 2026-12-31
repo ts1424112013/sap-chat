@@ -110,6 +110,22 @@ CLASS zcl_ai_agent_guard DEFINITION
       IMPORTING iv_plant     TYPE string
       RETURNING VALUE(rv_ok) TYPE abap_bool.
 
+    " V1.2(20261231): 库位级显示权限校验(区分具体 LGORT 与全厂放行)
+    CLASS-METHODS check_lgort_auth
+      IMPORTING iv_plant     TYPE string
+                iv_lgort     TYPE string
+      RETURNING VALUE(rv_ok) TYPE abap_bool.
+
+    " 工厂内至少有一个库位的权限。仅用于进入逐库位过滤，不能用来直接读全厂数量。
+    CLASS-METHODS has_location_auth
+      IMPORTING iv_plant     TYPE string
+      RETURNING VALUE(rv_ok) TYPE abap_bool.
+
+    " 全库位权限不从物料、采购和表级显示权限推断
+    CLASS-METHODS check_plant_wide_auth
+      IMPORTING iv_plant     TYPE string
+      RETURNING VALUE(rv_ok) TYPE abap_bool.
+
     CLASS-METHODS trim_result
       IMPORTING iv_text          TYPE string
                 iv_max           TYPE i DEFAULT gc_max_result_chars
@@ -360,8 +376,9 @@ CLASS zcl_ai_agent_guard IMPLEMENTATION.
     LOOP AT is_tool-params INTO DATA(ls_p).
 
       DATA(lv_val) = kv_get( it_kv = it_kv iv_name = ls_p-name ).
-      " SQL 是长文本，内部空格属于语义（尤其是字符串常量），不能压缩。
-      IF ls_p-ptype <> zcl_ai_tool_registry=>gc_pt_longtext.
+      " SQL 与知识查询长文本/原样编码: 保留大小写、空格与前导零, 不能压缩或转大写
+      IF ls_p-ptype <> zcl_ai_tool_registry=>gc_pt_longtext
+         AND ls_p-ptype <> zcl_ai_tool_registry=>gc_pt_rawtext.
         CONDENSE lv_val.
       ENDIF.
 
@@ -412,6 +429,13 @@ CLASS zcl_ai_agent_guard IMPLEMENTATION.
             lv_val = lv_val(40).
           ENDIF.
           lv_val = to_upper( lv_val ).
+
+        WHEN zcl_ai_tool_registry=>gc_pt_rawtext.
+          " V1.2: 知识查询编码/模块(保留大小写、前导零与中文; 超长明确拒绝, 不静默截断)
+          IF strlen( lv_val ) > 120.
+            ev_error = |参数 { ls_p-name } 超过 120 字符上限|.
+            RETURN.
+          ENDIF.
 
         WHEN zcl_ai_tool_registry=>gc_pt_longtext.
           " V14: 动态 SQL 语句(保留大小写 —— 字符串常量区分大小写;
@@ -531,6 +555,85 @@ CLASS zcl_ai_agent_guard IMPLEMENTATION.
     IF sy-subrc = 0.
       rv_ok = abap_true.
     ENDIF.
+
+  ENDMETHOD.
+
+  METHOD check_plant_wide_auth.
+
+    rv_ok = abap_false.
+
+    DATA lv_werks TYPE werks_d.
+    lv_werks = to_upper( iv_plant ).
+    CONDENSE lv_werks.
+    IF lv_werks IS INITIAL OR strlen( iv_plant ) > 4.
+      RETURN.
+    ENDIF.
+
+    IF zcl_ai_access=>is_admin( ) = abap_true.
+      rv_ok = abap_true.
+      RETURN.
+    ENDIF.
+    SELECT SINGLE cfgvalue FROM zai_chat_cfg
+      WHERE cfgkey = 'INV_PLANT_AUTH'
+      INTO @DATA(lv_inv_auth).
+    IF sy-subrc = 0.
+      DATA(lv_inv_flag) = to_upper( CONV string( lv_inv_auth ) ).
+      CONDENSE lv_inv_flag NO-GAPS.
+      IF lv_inv_flag = 'N'.
+        rv_ok = abap_true.
+        RETURN.
+      ENDIF.
+    ENDIF.
+
+    " 只有全库位授权能匹配通配值。受限用户必须逐库位校验。
+    AUTHORITY-CHECK OBJECT 'M_MSEG_LGO'
+      ID 'WERKS' FIELD lv_werks
+      ID 'LGORT' FIELD '*'
+      ID 'ACTVT' FIELD '03'.
+    rv_ok = xsdbool( sy-subrc = 0 ).
+  ENDMETHOD.
+
+  METHOD has_location_auth.
+    DATA lv_werks TYPE werks_d.
+    IF iv_plant IS INITIAL OR strlen( iv_plant ) > 4.
+      RETURN.
+    ENDIF.
+    lv_werks = to_upper( iv_plant ).
+    AUTHORITY-CHECK OBJECT 'M_MSEG_LGO'
+      ID 'WERKS' FIELD lv_werks
+      ID 'LGORT' DUMMY
+      ID 'ACTVT' FIELD '03'.
+    rv_ok = xsdbool( sy-subrc = 0 ).
+  ENDMETHOD.
+
+  METHOD check_lgort_auth.
+
+    rv_ok = abap_false.
+
+    DATA lv_werks TYPE werks_d.
+    DATA lv_lgort TYPE lgort_d.
+    lv_werks = to_upper( iv_plant ).
+    lv_lgort = to_upper( iv_lgort ).
+    CONDENSE: lv_werks, lv_lgort.
+    IF lv_werks IS INITIAL.
+      RETURN.
+    ENDIF.
+    IF lv_lgort IS INITIAL OR strlen( iv_lgort ) > 4 OR strlen( iv_plant ) > 4.
+      RETURN.
+    ENDIF.
+
+    " 1) 具体库位级对象 M_MSEG_LGO(精确校验 LGORT, 不用 DUMMY)
+    AUTHORITY-CHECK OBJECT 'M_MSEG_LGO'
+      ID 'WERKS' FIELD lv_werks
+      ID 'LGORT' FIELD lv_lgort
+      ID 'ACTVT' FIELD '03'.
+    IF sy-subrc = 0.
+      rv_ok = abap_true.
+      RETURN.
+    ENDIF.
+
+    " 2) 工厂级全库位显示权限
+    rv_ok = check_plant_wide_auth( iv_plant ).
 
   ENDMETHOD.
 

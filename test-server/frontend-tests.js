@@ -84,6 +84,7 @@ const registry = {
   // 20261024：DataGrid 只测纯函数，Dialog / HTML 给空壳
   'sap/m/Dialog': function () {},
   'sap/m/Button': function () {},
+  'sap/m/ActionSheet': function () {},
   'sap/ui/core/HTML': function () {}
 };
 function load(name) {
@@ -1175,6 +1176,13 @@ const countOf = (s, sub) => s.split(sub).length - 1;
     dlCfg.apiModel === 'qwen3-vl' && dlCfg.apiKey === 'sk-local' && dlCfg.authType === 'BEARER' &&
     dlCfg.maxTokens === 8192 && dlCfg.thinkMode === 'QW1');
 
+  const mainCfg = { endpointUrl: 'https://approved.corp/v1/chat/completions', apiKey: 'server-only' };
+  const privateCfg = DirectLlmService.resolveConfig({
+    prefs: { enabled: true, endpointUrl: 'https://custom.example/v1/chat/completions' }, serverDirect: mainCfg
+  });
+  const approvedCfg = DirectLlmService.resolveConfig({ prefs: { enabled: true }, serverDirect: mainCfg });
+  check('自定义直连不能继承服务器密钥，原地址仍可用服务器配置',
+    privateCfg.isCustomEndpoint && !privateCfg.apiKey && !approvedCfg.isCustomEndpoint && approvedCfg.apiKey === 'server-only');
   let mockThink = '', mockText = '';
   const mockStreamRes = await DirectLlmService.streamChat({
     mock: true, question: '请看这张截图', thinkOn: true,
@@ -1213,6 +1221,216 @@ const countOf = (s, sub) => s.split(sub).length - 1;
     /已完成 2 步/.test(compactCollapsedHtml) && !compactCollapsedHtml.includes('rtBody') &&
     compactExpandedHtml.includes('rtToolName') && compactExpandedHtml.includes('匹配 1ADZF5-1ZA11') &&
     !compactExpandedHtml.includes('rtThinkHead'));
+
+  console.log('\n━━ 20261231 双模型知识协作 / 角色隔离 / 联合对账与行级追溯');
+  {
+  const KnowledgeService = load('zai/chat/service/KnowledgeService');
+  const KnowledgePanel = load('zai/chat/controller/mixin/KnowledgePanel');
+  const SceneModelsV1 = load('zai/chat/controller/mixin/SceneModels');
+  const ComboDataV1 = load('zai/chat/utils/ComboData');
+  const DataGridV1 = load('zai/chat/utils/DataGrid');
+
+  const kbCfg = await KnowledgeService.loadConfig({ mock: true });
+  check('K01/K06 KnowledgeService.loadConfig(mock)：返回可用状态与独立 KB_MODEL_ID',
+    kbCfg.available === true && kbCfg.enabled === true && kbCfg.auto === true && kbCfg.kbModelId === 'KB_DEMO');
+
+  // 旧后端 404 时平滑隐藏知识入口，不阻塞对话
+  resetFetch([{ status: 404, text: 'Not Found' }]);
+  const kbCfg404 = await KnowledgeService.loadConfig({ mock: false });
+  check('旧后端 /knowledge/config 返回 404 时静默降级为不可用并隐藏入口',
+    kbCfg404.available === false && kbCfg404.enabled === false);
+
+  resetFetch([{ status: 200, text: JSON.stringify({ok: true, status: 'ANSWER_ONLY', answer: '已返回'}) },
+    { status: 200, text: '{"answer":"被截断' }]);
+  const reqKb = { sessionId: 'S_AG', requestId: 'r1', sessionMode: 'AGENT', scene: 'MM', query: '查操作说明' };
+  await KnowledgeService.ask(reqKb, { mock: false });
+  const sentKb = JSON.parse(fetchLog[0].init.body);
+  let brokenResponse = false;
+  try { await KnowledgeService.ask(reqKb, { mock: false }); } catch (e) { brokenResponse = /响应不完整/.test(e.message); }
+  check('真实请求格式带上任务会话和场景，截断的知识回答不能当成成功',
+    sentKb.sessionMode === 'AGENT' && sentKb.scene === 'MM' && sentKb.requestId === 'r1' && brokenResponse);
+  const kbSourced = await KnowledgeService.ask({ sessionId: 'S_KB', requestId: 'REQ_1', query: '退料怎么走流程？' }, { mock: true });
+  const kbDedup = await KnowledgeService.ask({ sessionId: 'S_KB', requestId: 'REQ_1', query: '退料怎么走流程？' }, { mock: true });
+  const kbAnsOnly = await KnowledgeService.ask({ sessionId: 'S_KB', requestId: 'REQ_2', query: '请按无原文答复说明下通用排查思路' }, { mock: true });
+  const kbNoHit = await KnowledgeService.ask({ sessionId: 'S_KB', requestId: 'REQ_3', query: 'ZNONE-999 查不到案例' }, { mock: true });
+  const kbDenied = await KnowledgeService.ask({ sessionId: 'S_KB', requestId: 'REQ_4', query: '查询无权限受限薪酬制度' }, { mock: true });
+  const kbTimeout = await KnowledgeService.ask({ sessionId: 'S_KB', requestId: 'REQ_5', query: '模拟超时场景' }, { mock: true });
+  const kbLive = await KnowledgeService.ask({ sessionId: 'S_KB', requestId: 'REQ_6', query: '料号 1ADZF5-1ZA11 当前库存是多少？' }, { mock: true });
+  check('K01-K05/K10 KnowledgeService.ask(mock)：覆盖五态、幂等去重与实时数据需核实标记',
+    kbSourced.status === 'SOURCED' && kbSourced.sources.length >= 1 &&
+    kbDedup.traceId === kbSourced.traceId && kbDedup.reused === true &&
+    kbAnsOnly.status === 'ANSWER_ONLY' && kbAnsOnly.sources.length === 0 &&
+    kbNoHit.status === 'NO_HIT' && kbDenied.status === 'DENIED' && kbTimeout.status === 'TIMEOUT' &&
+    kbLive.needsSapVerify === true);
+
+  const fbRes = await KnowledgeService.sendFeedback({
+    traceId: kbSourced.traceId, status: 'SOURCED', sourceId: 'SAP-MM-017', revision: 'V2.1',
+    elapsedMs: 180, feedback: 'SOLVED', query: '不应落库的问题原文', answer: '不应落库的回答原文'
+  }, { mock: true });
+  const fbLog = KnowledgeService._mockFeedbackLog();
+  const lastFb = fbLog[fbLog.length - 1];
+  check('K11 KnowledgeService.sendFeedback：仅记录脱敏元数据，不含 query/answer 原文',
+    fbRes.ok === true && lastFb.feedback === 'SOLVED' && lastFb.sourceId === 'SAP-MM-017' &&
+    !('query' in lastFb) && !('answer' in lastFb));
+
+  const htmlSourced = KnowledgePanel._kbEvidenceHtml(kbSourced, { onlyMode: true, question: 'M7 053' });
+  const htmlAnsOnly = KnowledgePanel._kbEvidenceHtml(kbAnsOnly, { onlyMode: true, question: '排查' });
+  const htmlLive = KnowledgePanel._kbEvidenceHtml(kbLive, { onlyMode: true, question: '查库存' });
+  const htmlTimeout = KnowledgePanel._kbEvidenceHtml(kbTimeout, { onlyMode: true, question: '超时' });
+  check('K02/K04/K05/K11 KnowledgePanel._kbEvidenceHtml：正确渲染出处卡、未提供原文提醒、结合 SAP 核实与反馈按钮',
+    htmlSourced.includes('kbSrcCard') && htmlSourced.includes('kbModeTag') && htmlSourced.includes('data-kb-fb="SOLVED"') &&
+    !htmlAnsOnly.includes('kbSrcCard') && htmlAnsOnly.includes('知识助手建议，未提供原文') &&
+    htmlLive.includes('data-kb-verify="1"') && htmlLive.includes('结合 SAP 核实') &&
+    htmlTimeout.includes('不代表没有此规定'));
+
+  // K06/K07：主模型列表过滤 KB_MODEL_ID、旧偏好切到 ONLY 不静默替身、直连拒绝 KB 模型并识别自定义端点
+  let turnedMode = '';
+  const fakeChatData = {
+    models: [
+      { ModelId: 'DEEPSEEK_V3', ModelName: 'DeepSeek', IsActive: 'X' },
+      { ModelId: 'KB_DEMO', ModelName: '公司知识模型', IsActive: 'X' }
+    ],
+    modelsView: [],
+    currentModel: 'KB_DEMO',
+    currentModelName: '',
+    currentModelLogo: '',
+    currentSession: { id: 'S_ISO', mode: 'CHAT', agentType: '' },
+    workspaceMode: 'CHAT',
+    kb: { visible: true, enabled: true, auto: true, kbModelId: 'KB_DEMO', defaultMode: 'AUTO', turnMode: 'AUTO' },
+    direct: { on: true, endpointUrl: 'https://custom.other/v1/chat/completions', apiKey: 'sk-1', authType: 'BEARER', apiModel: 'custom' }
+  };
+  const fakeChatModel = {
+    getProperty: (p) => p.replace(/^\//, '').split('/').reduce((o, k) => (o ? o[k] : undefined), fakeChatData),
+    setProperty: (p, v) => {
+      const ks = p.replace(/^\//, '').split('/');
+      let cur = fakeChatData;
+      for (let i = 0; i < ks.length - 1; i++) { cur = cur[ks[i]] = cur[ks[i]] || {}; }
+      cur[ks[ks.length - 1]] = v;
+    }
+  };
+  const fakeCtrl = {
+    getView: () => ({ getModel: () => fakeChatModel }),
+    _kbModelId: KnowledgePanel._kbModelId,
+    _kbSetTurnMode: (m) => { turnedMode = m; fakeChatData.kb.turnMode = m; },
+    _dlUser: DirectMediaPanel._dlUser,
+    _dlModelMeta: DirectMediaPanel._dlModelMeta,
+    _syncModelLabel: () => {},
+    _normScene: (s) => s || 'AUTO',
+    _rememberSessionModel: () => {}
+  };
+  SceneModelsV1._syncModelList.call(fakeCtrl);
+  const dlBlocked = DirectMediaPanel._dlResolve.call(fakeCtrl, 'KB_DEMO', false);
+  const dlCustom = DirectMediaPanel._dlResolve.call(fakeCtrl, 'DEEPSEEK_V3', false);
+  check('K06/K07 模型角色隔离：主列表排除 KB_DEMO、旧偏好切至 ONLY、直连阻断 KB_DEMO 并识别自定义端点',
+    fakeChatData.modelsView.length === 1 && fakeChatData.modelsView[0].ModelId === 'DEEPSEEK_V3' &&
+    turnedMode === 'ONLY' &&
+    dlBlocked && dlBlocked.enabled === false && dlBlocked.blockedKb === true &&
+    dlCustom && dlCustom.isCustomEndpoint === true);
+
+  // Q03/Q04：联合对账 4 行验证表（§8.1）+ 201 行全表排序 + 粒度门禁 + 单位冲突 + 截断拒绝 + 行级追溯
+  const dsDem = {
+    name: '需求表', artifactId: 'ART_DEM',
+    columns: [
+      { name: 'MATNR', label: '物料', numeric: false },
+      { name: 'WERKS', label: '工厂', numeric: false },
+      { name: 'MEINS', label: '单位', numeric: false },
+      { name: 'REQ_QTY', label: '需求量', numeric: true },
+      { name: 'UNIT_PRICE', label: '单价', numeric: true }
+    ],
+    rows: [
+      ['M-01', 'ABZ1', 'EA', 100, 12.5],
+      ['M-02', 'ABZ1', 'EA', 100, 15.0],
+      ['M-03', 'ABZ1', 'EA', 100, 18.0]
+    ]
+  };
+  const dsStk = {
+    name: '库存表', artifactId: 'ART_STK',
+    columns: [
+      { name: 'MATNR', label: '物料', numeric: false },
+      { name: 'WERKS', label: '工厂', numeric: false },
+      { name: 'MEINS', label: '单位', numeric: false },
+      { name: 'LABST', label: '可用库存', numeric: true },
+      { name: 'TRANSIT', label: '有效在途', numeric: true }
+    ],
+    rows: [
+      ['M-01', 'ABZ1', 'EA', 50, 0],
+      ['M-02', 'ABZ1', 'EA', 80, 25],
+      ['M-04', 'ABZ1', 'EA', 40, 0]
+    ]
+  };
+  const rec4 = ComboDataV1.reconcile([dsDem, dsStk], ['需求表', '库存表'], {
+    keys: ['MATNR', 'WERKS'], demandCol: 'REQ_QTY', availCol: 'LABST', transitCol: 'TRANSIT',
+    unitCol: 'MEINS', sortBy: 'SHORTAGE'
+  });
+  const colIdx = (name) => rec4.columns.findIndex(c => c.name === name);
+  const byMat = (m) => rec4.rows.find(r => r[0] === m);
+  const rM1 = byMat('M-01'), rM2 = byMat('M-02'), rM3 = byMat('M-03'), rM4 = byMat('M-04');
+  check('Q03 联合对账 4 行黄金样例：缺口/富余精确计算，缺失侧保留空值标待核实/仅库存侧有记录，差异率与单价标 nonAdditive',
+    rec4.status === 'OK' &&
+    rM1[colIdx('_DIFF')] === '50' && rM1[colIdx('_SHORTAGE')] === '50' && rM1[colIdx('_SURPLUS')] === '0' && rM1[colIdx('_RECON_STATUS')] === '缺口' &&
+    rM2[colIdx('_DIFF')] === '-5' && rM2[colIdx('_SHORTAGE')] === '0' && rM2[colIdx('_SURPLUS')] === '5' && rM2[colIdx('_RECON_STATUS')] === '富余' &&
+    rM3[colIdx('_DIFF')] === '' && rM3[colIdx('_SHORTAGE')] === '' && rM3[colIdx('_RECON_STATUS')] === '待核实' &&
+    rM4[colIdx('_DIFF')] === '' && rM4[colIdx('_SHORTAGE')] === '' && rM4[colIdx('_RECON_STATUS')] === '仅库存侧有记录' &&
+    rec4.columns[colIdx('_DIFF_RATE')].nonAdditive === true &&
+    rec4.reconcile.counters.shortage === 1 && rec4.reconcile.counters.pending === 1);
+
+  const recOpt = { keys: ['MATNR', 'WERKS'], demandCol: 'REQ_QTY', availCol: 'LABST' };
+  const calc = (demand, stock, opt = {}, extra = []) => ComboDataV1.reconcile([
+    { ...dsDem, rows: demand.map(q => ['M', 'ABZ1', 'EA', q, 10]) },
+    { ...dsStk, rows: stock.map(q => ['M', 'ABZ1', 'EA', ...q]) }, ...extra
+  ], [], { ...recOpt, ...opt });
+  const unknown = calc([60, 60], [[100]]);
+  const confirmed = calc([60, 60], [[100]], { confirmedNoTransit: true });
+  const inTransit = { transitCol: 'TRANSIT' };
+  check('小数数量相等时无虚假缺口', calc([0.1, 0.2], [[0.3, 0]], { transit_col: 'TRANSIT' }).rows[0][colIdx('_RECON_STATUS')] === '平衡');
+  check('对账未提供在途时不填零，明确无在途时同一库存只扣一次',
+    unknown.rows[0][colIdx('_RECON_STATUS')] === '待核实' && unknown.rows[0][colIdx('_TRANSIT')] === '' &&
+    unknown.rows[0][colIdx('_DIFF')] === '' && confirmed.rows.length === 1 && confirmed.rows[0][colIdx('_SHORTAGE')] === '20');
+  check('对账缺在途、数量部分无效或缺单侧记录时保留空值，真实零值正常计算',
+    [calc([60], [[50, '']], inTransit), calc([60, ''], [[50, 0]], inTransit),
+      calc([60], [[50, 0], ['abc', 5]], inTransit), calc([60], [[50, 0], [4, '2%']], inTransit),
+      calc([60], [[50]], inTransit, [{ ...dsStk, rows: [] }])
+    ].every(r => r.rows[0][colIdx('_RECON_STATUS')] === '待核实' && r.rows[0][colIdx('_DIFF')] === '') &&
+    calc([60], [[50, 0]], inTransit).rows[0][colIdx('_SHORTAGE')] === '10');
+  check('对账核对第三份来源的单位、字段冲突、空关联键和单价列',
+    calc([60], [[50]], inTransit, [{ ...dsStk, rows: [['M', 'ABZ1', 'KG', 0, 10]] }]).code === 'UNIT_CONFLICT' &&
+    calc([60], [[50]], { transitCol: 'LABST' }).status === 'ERROR' &&
+    calc([60], [[50]], { transitCol: 'UNKNOWN' }).status === 'ERROR' &&
+    calc([60], [[50]], { demandCol: 'UNIT_PRICE' }).status === 'ERROR' &&
+    calc([60], [[50]], inTransit, [{ ...dsStk, rows: [['', 'ABZ1', 'EA', 0, 10]] }]).status === 'ERROR');
+
+  // Q04 201 行全表算完再排再分页：第 201 行最大缺口排在第 1，追溯 HTML 完整呈现公式/结果号/计数
+  const rowsDem201 = [], rowsStk201 = [];
+  for (let i = 1; i <= 201; i++) {
+    const code = 'M-' + String(i).padStart(4, '0');
+    rowsDem201.push([code, 'ABZ1', 'EA', i === 201 ? 10000 : 100]);
+    rowsStk201.push([code, 'ABZ1', 'EA', i === 201 ? 1 : 90]);
+  }
+  const rec201 = ComboDataV1.reconcile([
+    { name: '大需求表', artifactId: 'ART_D201', columns: [{ name: 'MATNR', label: '物料' }, { name: 'WERKS', label: '工厂' }, { name: 'MEINS', label: '单位' }, { name: 'REQ_QTY', label: '需求量', numeric: true }], rows: rowsDem201 },
+    { name: '大库存表', artifactId: 'ART_S201', columns: [{ name: 'MATNR', label: '物料' }, { name: 'WERKS', label: '工厂' }, { name: 'MEINS', label: '单位' }, { name: 'LABST', label: '可用库存', numeric: true }], rows: rowsStk201 }
+  ], ['大需求表', '大库存表'], { confirmedNoTransit: true, keys: ['MATNR', 'WERKS'], demandCol: 'REQ_QTY', availCol: 'LABST', unitCol: 'MEINS', sortBy: 'SHORTAGE' });
+  const traceHtml = DataGridV1.rowTraceHtml(rec201, rec201.rows[0], 0);
+  check('Q04 全表计算再排序 + 行级追溯：第 201 行最大缺口 9999 排第 1，DataGrid.rowTraceHtml 显示口径与结果号',
+    rec201.status === 'OK' && rec201.rows[0][0] === 'M-0201' &&
+    rec201.rows[0][rec201.columns.findIndex(c => c.name === '_SHORTAGE')] === '9999' &&
+    DataGridV1.hasTraceMeta(rec201) === true &&
+    traceHtml.includes('ART_D201') && traceHtml.includes('ART_S201') && traceHtml.includes('行级对账追溯'));
+
+  // 粒度门禁 / 截断来源拒绝 / 单位冲突拒绝
+  const dsStkLgort = {
+    name: '库位库存', columns: [{ name: 'MATNR', label: '物料' }, { name: 'WERKS', label: '工厂' }, { name: 'LGORT', label: '仓码' }, { name: 'LABST', label: '可用库存', numeric: true }],
+    rows: [['M-01', 'ABZ1', 'S33F', 50]]
+  };
+  const recGran = ComboDataV1.reconcile([dsDem, dsStkLgort], ['需求表', '库位库存'], { keys: ['MATNR', 'WERKS'], demandCol: 'REQ_QTY', availCol: 'LABST' });
+  const recTrunc = ComboDataV1.reconcile([Object.assign({ truncated: true }, dsDem), dsStk], ['需求表', '库存表'], { keys: ['MATNR', 'WERKS'], demandCol: 'REQ_QTY', availCol: 'LABST' });
+  const dsStkUnitDiff = Object.assign({}, dsStk, { rows: [['M-01', 'ABZ1', 'KG', 50, 0]] });
+  const recUnit = ComboDataV1.reconcile([dsDem, dsStkUnitDiff], ['需求表', '库存表'], { keys: ['MATNR', 'WERKS'], demandCol: 'REQ_QTY', availCol: 'LABST', unitCol: 'MEINS' });
+  check('Q03 联合对账门禁：工厂vs库位粒度拦截、截断来源拒绝、单位不一致拒绝',
+    recGran.status === 'ERROR' && recGran.code === 'GRANULARITY_CONFIRM' &&
+    recTrunc.status === 'ERROR' && recTrunc.code === 'TRUNCATED_SOURCE' &&
+    recUnit.status === 'ERROR' && recUnit.code === 'UNIT_CONFLICT');
+  }
 
   console.log(`\n━━ 结果：${passed} 通过，${failed} 失败`);
   process.exit(failed ? 1 : 0);

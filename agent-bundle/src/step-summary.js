@@ -53,7 +53,8 @@ export function toolOk(text, status) {
   const t = String(text || "").trim();
   if (status === "error" || /^(Error|工具执行失败)/.test(t)) return false;
   if (/^\{\s*"ok"\s*:\s*false\b/.test(t)) return false;
-  if (/^\{\s*"status"\s*:\s*"(?:DENIED|ERROR)"/i.test(t)) return false;
+  if (/^\{\s*"status"\s*:\s*"(?:DENIED|ERROR|TIMEOUT)"/i.test(t)) return false;
+  if (/"errorCode"\s*:\s*"(?:KB_DENIED|KB_DISABLED|KB_TIMEOUT|KB_ERROR|KB_MAX_CALLS|INVALID_QUERY|QUERY_TOO_LONG|INVALID_PARAM)"/i.test(t)) return false;
   return true;
 }
 
@@ -68,10 +69,22 @@ export function summarizeStep(tool, args, text, ok) {
     return cut(error?.error || error?.message || error?.note || failed?.error || first, 100) || "失败";
   }
   const o = parse(t);
-  if (o && (o.ok === false || o.status === "DENIED" || o.status === "ERROR")) {
+  if (o && (o.ok === false || o.status === "DENIED" || o.status === "ERROR" || o.status === "TIMEOUT")) {
     return cut(o.error || o.message || o.note || "失败", 100);
   }
   switch (tool) {
+    case "search_sap_knowledge":
+      if (o && o.status) {
+        const st = String(o.status).toUpperCase();
+        if (st === "SOURCED") {
+          const cnt = Array.isArray(o.sources) ? o.sources.length : 0;
+          return cnt > 0 ? `命中 ${n(cnt)} 条公司资料` : "命中公司资料";
+        }
+        if (st === "ANSWER_ONLY") return "知识助手建议（未提供原文）";
+        if (st === "NO_HIT") return "未找到匹配资料";
+        return cut(o.message || "公司知识暂不可用", 80);
+      }
+      break;
     case "resolve_material":
       if (o && o.found != null) {
         if (!o.found) return "未找到匹配料号";
@@ -83,20 +96,36 @@ export function summarizeStep(tool, args, text, ok) {
       }
       break;
     case "get_stock_snapshot":
-      if (o && o.location_rows != null) {
-        if (!o.location_rows) return "无库存记录";
+      if (o) {
+        const rs = String(o.recordStatus || o.record_status || "").toUpperCase();
+        const lg = o.lgort ? String(o.lgort) : "";
         const u = o.unit ? " " + o.unit : "";
-        return `${n(o.location_rows)} 个库位，非限制 ${n(o.totals?.labst)}${u}`;
+        if (rs === "NO_MATERIAL") return "物料主档不存在（MARA 无记录）";
+        if (rs === "NOT_IN_PLANT") return `未扩展至工厂 ${o.plant || ""}（MARC 无记录）`;
+        if (rs === "NO_LOCATION_STOCK") return lg ? `库位 ${lg} 无库存记录` : "无库存记录";
+        if (rs === "ZERO_STOCK") return `${lg ? "库位 " + lg : n(o.location_rows ?? o.locationRows) + " 个库位"}，真实零库存 0${u}`;
+        const rows = o.location_rows != null ? o.location_rows : o.locationRows;
+        if (rows != null) {
+          if (!rows) return lg ? `库位 ${lg} 无库存记录` : "无库存记录";
+          if (o.scope === "LOCATION" && lg) return `库位 ${lg}，非限制 ${n(o.totals?.labst)}${u}`;
+          if (o.scope === "AUTHORIZED_LOCATIONS") return `已授权 ${n(rows)} 个库位，非限制 ${n(o.totals?.labst)}${u}`;
+          return `${n(rows)} 个库位，非限制 ${n(o.totals?.labst)}${u}`;
+        }
       }
       break;
     case "get_daily_movement":
       if (o && Array.isArray(o.movements)) {
-        return o.movements.length ? `${n(o.movements.length)} 组收发` : "当日无收发";
+        const sc = o.scope === "LOCATION" && o.lgort ? `库位 ${o.lgort} · ` : "";
+        return o.movements.length ? `${sc}${n(o.movements.length)} 组收发` : `${sc}当日无收发`;
       }
       break;
     case "get_batch_stock":
       if (o && Array.isArray(o.batches)) {
-        return o.batches.length ? `${n(o.batches.length)} 条批次` : "无批次库存";
+        if (!o.batches.length) return o.lgort ? `库位 ${o.lgort} 无批次库存` : "无批次库存";
+        const tot = o.totalRows != null ? o.totalRows : o.total_rows;
+        const more = o.hasMore === true || o.has_more === true || o.truncated === "X";
+        if (tot != null && more) return `前 ${n(o.batches.length)} / 共 ${n(tot)} 条批次（有后续）`;
+        return `${n(o.batches.length)} 条批次`;
       }
       break;
     case "search_tables":
@@ -217,6 +246,9 @@ export function summarizeStep(tool, args, text, ok) {
 /** 工具行上显示的主要参数（一个，过长截断） */
 export function mainArg(tool, args) {
   const a = args || {};
+  if (tool === "search_sap_knowledge") {
+    return cut([a.module, a.error_code, a.query].filter(Boolean).join(" · "), 80);
+  }
   if (tool === "resolve_material") {
     return cut([a.material_hint, a.plant].filter(Boolean).join(" · "), 80);
   }

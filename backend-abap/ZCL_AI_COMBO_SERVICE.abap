@@ -231,6 +231,17 @@ CLASS zcl_ai_combo_service DEFINITION
              aggregated  TYPE abap_bool,
            END OF ty_src.
     TYPES tt_src TYPE STANDARD TABLE OF ty_src WITH DEFAULT KEY.
+    TYPES: BEGIN OF ty_reconcile,
+             enabled            TYPE abap_bool,
+             demand_col         TYPE string,
+             avail_col          TYPE string,
+             transit_col        TYPE string,
+             rate_base          TYPE string,   " DEMAND / AVAIL
+             sort_by            TYPE string,   " SHORTAGE / ABS_DIFF / DIFF
+             allow_plant_rollup TYPE abap_bool,
+             confirmed_no_transit TYPE abap_bool,
+             demand_count_index TYPE i,
+           END OF ty_reconcile.
     TYPES: BEGIN OF ty_spec,
              mode        TYPE string,      " APPEND / JOIN / SIDE
              inner       TYPE abap_bool,
@@ -240,6 +251,7 @@ CLASS zcl_ai_combo_service DEFINITION
              title       TYPE string,
              group_by    TYPE tt_str,      " 组合表列名
              sources     TYPE tt_src,
+             reconcile   TYPE ty_reconcile, " V3.1: 固定对账口径(差额/绝对差额/缺口/差异率)
            END OF ty_spec.
     TYPES tt_ds TYPE STANDARD TABLE OF zcl_ai_odata_shaper=>ty_dataset WITH DEFAULT KEY.
 
@@ -300,6 +312,25 @@ CLASS zcl_ai_combo_service DEFINITION
     CLASS-METHODS is_unit
       IMPORTING is_col TYPE zcl_ai_odata_shaper=>ty_column
       RETURNING VALUE(rv) TYPE abap_bool.
+    CLASS-METHODS is_lgort_col
+      IMPORTING is_col    TYPE zcl_ai_odata_shaper=>ty_column
+      RETURNING VALUE(rv) TYPE abap_bool.
+    CLASS-METHODS is_rate_or_price
+      IMPORTING is_col    TYPE zcl_ai_odata_shaper=>ty_column
+      RETURNING VALUE(rv) TYPE abap_bool.
+    CLASS-METHODS quantity_unit_col
+      IMPORTING is_ds TYPE zcl_ai_odata_shaper=>ty_dataset
+      RETURNING VALUE(rv) TYPE i.
+    CLASS-METHODS apply_reconcile
+      IMPORTING is_spec       TYPE ty_spec
+                it_ds         TYPE tt_ds
+                it_src        TYPE tt_src
+                it_keyidx     TYPE tt_int
+      EXPORTING ev_recon_json TYPE string
+                ev_error      TYPE string
+      CHANGING  cs_ds         TYPE zcl_ai_odata_shaper=>ty_dataset
+                ct_non_add    TYPE tt_int
+                cv_note       TYPE string.
     CLASS-METHODS col_selected
       IMPORTING it_keep   TYPE tt_str
                 iv_name   TYPE string
@@ -332,7 +363,8 @@ CLASS zcl_ai_combo_service DEFINITION
                 ev_matched   TYPE i
                 ev_note      TYPE string
                 et_non_add   TYPE tt_int
-      CHANGING  ct_src       TYPE tt_src.
+      CHANGING  ct_src       TYPE tt_src
+                cs_recon     TYPE ty_reconcile.
     CLASS-METHODS side_summary_json
       IMPORTING it_ds     TYPE tt_ds
                 it_src    TYPE tt_src
@@ -572,10 +604,6 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
       ev_error = |不认识的连接方式 { lv_jtyp }(只支持 left / inner / full)|.
       RETURN.
     ENDIF.
-    IF es_spec-mode = 'JOIN' AND lv_jtyp = 'FULL' AND es_spec-join_policy <> 'AGG_BOTH'.
-      ev_error = '全外连接(full)仅支持「先按关联列汇总再对账(agg_both)」模式'.
-      RETURN.
-    ENDIF.
     es_spec-join_type = lv_jtyp.
     es_spec-inner     = xsdbool( lv_jtyp = 'INNER' ).
 
@@ -643,6 +671,67 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
 
+    " V3.1: 固定对账口径(仅允许已有列与固定运算, 拒绝任意公式代码)
+    DATA(lv_rec) = lo->child( iv_id = lv_root iv_name = 'reconcile' ).
+    IF lv_rec > 0 AND lo->kind( lv_rec ) = 'O'.
+      DATA(lv_ren) = to_lower( condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'enabled' ) ) ) ).
+      es_spec-reconcile-demand_col = condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'demandCol' ) ) ).
+      IF es_spec-reconcile-demand_col IS INITIAL.
+        es_spec-reconcile-demand_col = condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'demand_col' ) ) ).
+      ENDIF.
+      es_spec-reconcile-avail_col = condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'availCol' ) ) ).
+      IF es_spec-reconcile-avail_col IS INITIAL.
+        es_spec-reconcile-avail_col = condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'avail_col' ) ) ).
+      ENDIF.
+      es_spec-reconcile-transit_col = condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'transitCol' ) ) ).
+      IF es_spec-reconcile-transit_col IS INITIAL.
+        es_spec-reconcile-transit_col = condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'transit_col' ) ) ).
+      ENDIF.
+      es_spec-reconcile-rate_base = to_upper( condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'rateBase' ) ) ) ).
+      IF es_spec-reconcile-rate_base IS INITIAL.
+        es_spec-reconcile-rate_base = to_upper( condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'rate_base' ) ) ) ).
+      ENDIF.
+      IF es_spec-reconcile-rate_base <> 'AVAIL'.
+        es_spec-reconcile-rate_base = 'DEMAND'.
+      ENDIF.
+      es_spec-reconcile-sort_by = to_upper( condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'sortBy' ) ) ) ).
+      IF es_spec-reconcile-sort_by IS INITIAL.
+        es_spec-reconcile-sort_by = to_upper( condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'sort_by' ) ) ) ).
+      ENDIF.
+      IF es_spec-reconcile-sort_by <> 'ABS_DIFF' AND es_spec-reconcile-sort_by <> 'DIFF'.
+        es_spec-reconcile-sort_by = 'SHORTAGE'.
+      ENDIF.
+      DATA(lv_rollup) = to_lower( condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'allowPlantRollup' ) ) ) ).
+      IF lv_rollup IS INITIAL.
+        lv_rollup = to_lower( condense( lo->text( lo->child( iv_id = lv_rec iv_name = 'allow_plant_rollup' ) ) ) ).
+      ENDIF.
+      es_spec-reconcile-allow_plant_rollup = xsdbool( lv_rollup = 'true' ).
+      DATA(lv_zero) = lo->text( lo->child( iv_id = lv_rec iv_name = 'confirmedNoTransit' ) ).
+      IF lv_zero IS INITIAL.
+        lv_zero = lo->text( lo->child( iv_id = lv_rec iv_name = 'confirmed_no_transit' ) ).
+      ENDIF.
+      es_spec-reconcile-confirmed_no_transit = xsdbool( to_lower( condense( lv_zero ) ) = 'true' ).
+      es_spec-reconcile-enabled = xsdbool( lv_ren <> 'false' ).
+    ENDIF.
+    IF es_spec-reconcile-enabled = abap_true.
+      IF es_spec-mode <> 'JOIN' OR lines( es_spec-sources ) < 2 OR lines( es_spec-sources ) > 3
+         OR es_spec-reconcile-demand_col IS INITIAL OR es_spec-reconcile-avail_col IS INITIAL.
+        ev_error = '固定对账需要 JOIN，按需求、库存、可选在途的顺序提供来源，指定需求列和可用库存列'.
+        RETURN.
+      ENDIF.
+      IF ( lines( es_spec-sources ) = 3 AND es_spec-reconcile-transit_col IS INITIAL )
+         OR ( es_spec-reconcile-confirmed_no_transit = abap_true AND es_spec-reconcile-transit_col IS NOT INITIAL ).
+        ev_error = '请核对在途来源和数量列，只有已确认无在途且未传在途列时才能按零计算'.
+        RETURN.
+      ENDIF.
+      " 各侧先汇总后全连接，库存只抵扣一次，单侧记录保留。
+      es_spec-join_policy = 'AGG_BOTH'.
+      es_spec-join_type = 'FULL'.
+      es_spec-inner = abap_false.
+    ELSEIF es_spec-mode = 'JOIN' AND lv_jtyp = 'FULL' AND es_spec-join_policy <> 'AGG_BOTH'.
+      ev_error = '全外连接(full)仅支持「先按关联列汇总再对账(agg_both)」模式'.
+      RETURN.
+    ENDIF.
   ENDMETHOD.
 
 
@@ -964,6 +1053,285 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
             rv = abap_true.
         ENDCASE.
     ENDCASE.
+  ENDMETHOD.
+
+
+  METHOD is_lgort_col.
+    DATA(lv_n) = to_upper( condense( is_col-name ) ).
+    DATA(lv_l) = condense( is_col-label ).
+    rv = xsdbool( lv_n = 'LGORT' OR lv_l = '库位' OR lv_l = '庫位' OR lv_l = '仓码' OR lv_l = '倉碼' OR lv_l = '库存地点' OR lv_l = '庫存地點' ).
+  ENDMETHOD.
+
+
+  METHOD is_rate_or_price.
+    DATA(lv_n) = to_upper( condense( is_col-name ) ).
+    DATA(lv_l) = condense( is_col-label ).
+    IF lv_n = '_DIFF_RATE' OR lv_n = 'NETPR' OR lv_n = 'STPRS' OR lv_n = 'VERPR' OR lv_n = 'KBETR'
+       OR lv_n CP 'NETPR_*' OR lv_n CP 'STPRS_*' OR lv_n CP 'VERPR_*' OR lv_n CP 'KBETR_*'
+       OR lv_n CS 'PRICE' OR lv_n CS 'RATE' OR lv_n CS 'PCT' OR lv_n CS 'RATIO'.
+      rv = abap_true.
+      RETURN.
+    ENDIF.
+    IF lv_l CS '单价' OR lv_l CS '單價' OR lv_l CS '差异率' OR lv_l CS '差異率'
+       OR lv_l CS '占比' OR lv_l CS '百分比' OR lv_l CS '%'.
+      rv = abap_true.
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD quantity_unit_col.
+    LOOP AT is_ds-columns INTO DATA(ls_col).
+      DATA(lv_idx) = sy-tabix.
+      CASE to_upper( ls_col-name ).
+        WHEN 'MEINS'.
+          rv = lv_idx.
+          RETURN.
+        WHEN 'WAERS' OR 'CURRENCY'.
+          CONTINUE.
+      ENDCASE.
+      IF rv = 0 AND is_unit( ls_col ) = abap_true AND ls_col-label <> '币种' AND ls_col-label <> '幣別'
+         AND ls_col-label <> '币别' AND ls_col-label <> '货币' AND ls_col-label <> '貨幣'.
+        rv = lv_idx.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD apply_reconcile.
+
+    " V3.1: 固定对账计算(差额 = 需求 - 可用 - 有效在途; 缺口 = max(差额, 0); 绝对差额; 差异率)
+    " 缺失值保留为「待核实 / 仅库存侧有记录」，绝不填 0; 先全量计算并稳定排序，再落库分页
+    TYPES: BEGIN OF ty_rsort,
+             bucket  TYPE i,          " 0 可算 / 1 待核实 / 2 仅库存侧
+             primary TYPE decfloat34, " 排序主值(shortage / abs_diff / diff)
+             tiekey  TYPE string,     " 并列按工厂/库位/物料等关联键升序稳定排序
+             idx     TYPE i,
+           END OF ty_rsort.
+    DATA: lt_sort       TYPE STANDARD TABLE OF ty_rsort WITH DEFAULT KEY,
+          ls_sort       TYPE ty_rsort,
+          lt_new_rows   TYPE zcl_ai_odata_shaper=>tt_row,
+          lv_dem_ci     TYPE i,
+          lv_avl_ci     TYPE i,
+          lv_trn_ci     TYPE i,
+          lv_vdem       TYPE string,
+          lv_vavl       TYPE string,
+          lv_vtrn       TYPE string,
+          lv_ndem       TYPE decfloat34,
+          lv_navl       TYPE decfloat34,
+          lv_ntrn       TYPE decfloat34,
+          lv_ok_d       TYPE abap_bool,
+          lv_ok_a       TYPE abap_bool,
+          lv_ok_t       TYPE abap_bool,
+          lv_diff       TYPE decfloat34,
+          lv_abs        TYPE decfloat34,
+          lv_short      TYPE decfloat34,
+          lv_surp       TYPE decfloat34,
+          lv_base       TYPE decfloat34,
+          lv_rate_txt   TYPE string,
+          lv_status     TYPE string,
+          lv_c_short    TYPE i,
+          lv_c_surp     TYPE i,
+          lv_c_bal      TYPE i,
+          lv_c_pend     TYPE i,
+          lv_c_stock    TYPE i,
+          lv_c_trunc    TYPE i,
+          lv_c_fanout   TYPE i.
+
+    CLEAR: ev_recon_json, ev_error.
+    IF is_spec-reconcile-enabled = abap_false.
+      RETURN.
+    ENDIF.
+
+    " 1) 截断来源不能出全量对账排名
+    LOOP AT it_src INTO DATA(ls_tr_chk).
+      IF ls_tr_chk-truncated = abap_true.
+        lv_c_trunc = lv_c_trunc + 1.
+      ENDIF.
+    ENDLOOP.
+    IF lv_c_trunc > 0.
+      ev_error = |有 { lv_c_trunc } 份来源数据已截断，不能基于部分数据做全量对账排名，请缩小筛选范围后重跑。|.
+      RETURN.
+    ENDIF.
+
+    " 2) 粒度校验: 需求表缺库位而库存表含库位时，未确认按工厂汇总前禁止把一笔工厂需求分发到每个库位
+    IF is_spec-reconcile-allow_plant_rollup = abap_false AND lines( it_ds ) >= 2.
+      READ TABLE it_ds INTO DATA(ls_d0) INDEX 1.
+      READ TABLE it_ds INTO DATA(ls_d1) INDEX 2.
+      DATA(lv_key_has_lgort) = abap_false.
+      LOOP AT it_keyidx INTO DATA(lv_kci0).
+        READ TABLE cs_ds-columns INTO DATA(ls_kc0) INDEX lv_kci0.
+        IF sy-subrc = 0 AND is_lgort_col( ls_kc0 ) = abap_true.
+          lv_key_has_lgort = abap_true.
+          EXIT.
+        ENDIF.
+      ENDLOOP.
+      IF lv_key_has_lgort = abap_false.
+        DATA(lv_d0_lg) = abap_false.
+        DATA(lv_d1_lg) = abap_false.
+        LOOP AT ls_d0-columns INTO DATA(ls_c0).
+          IF is_lgort_col( ls_c0 ) = abap_true.
+            lv_d0_lg = abap_true.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+        LOOP AT ls_d1-columns INTO DATA(ls_c1).
+          IF is_lgort_col( ls_c1 ) = abap_true.
+            lv_d1_lg = abap_true.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+        IF lv_d0_lg = abap_false AND lv_d1_lg = abap_true.
+          ev_error = '需求表缺少库位维度而库存表包含库位，请先确认是否按工厂汇总核对（确认后传 allowPlantRollup:true），系统不会将工厂需求分发到每个库位。'.
+          RETURN.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+
+    " 3) 定位固定参与列(仅允许已有列, 不接受任意公式)
+    lv_dem_ci = col_index( is_ds = cs_ds iv_name = is_spec-reconcile-demand_col ).
+    lv_avl_ci = col_index( is_ds = cs_ds iv_name = is_spec-reconcile-avail_col ).
+    IF lv_dem_ci = 0 OR lv_avl_ci = 0.
+      ev_error = |对账列不存在: demandCol={ is_spec-reconcile-demand_col }, availCol={ is_spec-reconcile-avail_col }|.
+      RETURN.
+    ENDIF.
+    IF is_spec-reconcile-transit_col IS NOT INITIAL.
+      lv_trn_ci = col_index( is_ds = cs_ds iv_name = is_spec-reconcile-transit_col ).
+      IF lv_trn_ci = 0.
+        ev_error = |在途列不存在: transitCol={ is_spec-reconcile-transit_col }|.
+        RETURN.
+      ENDIF.
+    ENDIF.
+
+    lv_c_fanout = lines( ct_non_add ).
+    IF lv_c_fanout > 0 OR lv_trn_ci = lv_avl_ci.
+      ev_error = '对账不能重复分配库存或使用同一列同时计算库存和在途'.
+      RETURN.
+    ENDIF.
+
+    " 单价/百分比列统一标记不可直接跨行求和
+    LOOP AT cs_ds-columns INTO DATA(ls_chk_col).
+      DATA(lv_chk_ci) = sy-tabix.
+      IF is_rate_or_price( ls_chk_col ) = abap_true AND NOT line_exists( ct_non_add[ table_line = lv_chk_ci ] ).
+        APPEND lv_chk_ci TO ct_non_add.
+      ENDIF.
+    ENDLOOP.
+
+    " 4) 追加固定对账输出列
+    APPEND VALUE #( name = '_DIFF'         label = '差额'     is_numeric = abap_true  ) TO cs_ds-columns.
+    APPEND VALUE #( name = '_ABS_DIFF'     label = '绝对差额' is_numeric = abap_true  ) TO cs_ds-columns.
+    APPEND VALUE #( name = '_SHORTAGE'     label = '缺口'     is_numeric = abap_true  ) TO cs_ds-columns.
+    APPEND VALUE #( name = '_SURPLUS'      label = '富余'     is_numeric = abap_true  ) TO cs_ds-columns.
+    APPEND VALUE #( name = '_DIFF_RATE'    label = '差异率'   is_numeric = abap_false ) TO cs_ds-columns.
+    DATA(lv_rate_ci) = lines( cs_ds-columns ).
+    APPEND lv_rate_ci TO ct_non_add.
+    APPEND VALUE #( name = '_RECON_STATUS' label = '对账状态' is_numeric = abap_false ) TO cs_ds-columns.
+
+    " 5) 逐行严格计算(缺失不填 0) + 构建全量排序键
+    LOOP AT cs_ds-rows ASSIGNING FIELD-SYMBOL(<ls_r>).
+      DATA(lv_ridx) = sy-tabix.
+      CLEAR: lv_vdem, lv_vavl, lv_vtrn, lv_ndem, lv_navl, lv_ntrn, lv_ok_d, lv_ok_a, lv_ok_t.
+      READ TABLE <ls_r>-cells INTO lv_vdem INDEX lv_dem_ci.
+      READ TABLE <ls_r>-cells INTO lv_vavl INDEX lv_avl_ci.
+      lv_vdem = condense( lv_vdem ).
+      lv_vavl = condense( lv_vavl ).
+      to_num( EXPORTING iv = lv_vdem IMPORTING ev_num = lv_ndem ev_ok = lv_ok_d ).
+      to_num( EXPORTING iv = lv_vavl IMPORTING ev_num = lv_navl ev_ok = lv_ok_a ).
+
+      IF lv_trn_ci > 0.
+        READ TABLE <ls_r>-cells INTO lv_vtrn INDEX lv_trn_ci.
+        lv_vtrn = condense( lv_vtrn ).
+        to_num( EXPORTING iv = lv_vtrn IMPORTING ev_num = lv_ntrn ev_ok = lv_ok_t ).
+      ELSE.
+        lv_ok_t = is_spec-reconcile-confirmed_no_transit.
+      ENDIF.
+
+      CLEAR ls_sort.
+      ls_sort-idx = lv_ridx.
+      LOOP AT it_keyidx INTO DATA(lv_ki).
+        DATA lv_kv TYPE string.
+        CLEAR lv_kv.
+        READ TABLE <ls_r>-cells INTO lv_kv INDEX lv_ki.
+        ls_sort-tiekey = ls_sort-tiekey && |\|{ to_upper( condense( lv_kv ) ) }|.
+      ENDLOOP.
+
+      IF lv_ok_d = abap_true AND lv_ok_a = abap_true AND lv_ok_t = abap_true.
+        lv_diff  = lv_ndem - lv_navl - lv_ntrn.
+        lv_abs   = abs( lv_diff ).
+        lv_short = COND decfloat34( WHEN lv_diff > 0 THEN lv_diff ELSE 0 ).
+        lv_surp  = COND decfloat34( WHEN lv_diff < 0 THEN 0 - lv_diff ELSE 0 ).
+        lv_base  = COND decfloat34( WHEN is_spec-reconcile-rate_base = 'AVAIL' THEN lv_navl ELSE lv_ndem ).
+        IF lv_base = 0.
+          lv_rate_txt = '不可计算'.
+        ELSE.
+          lv_rate_txt = |{ num_out( lv_diff * 100 / lv_base ) }%|.
+        ENDIF.
+        IF lv_short > 0.
+          lv_status  = '缺口'.
+          lv_c_short = lv_c_short + 1.
+        ELSEIF lv_surp > 0.
+          lv_status = '富余'.
+          lv_c_surp = lv_c_surp + 1.
+        ELSE.
+          lv_status = '平衡'.
+          lv_c_bal  = lv_c_bal + 1.
+        ENDIF.
+        APPEND num_out( lv_diff )  TO <ls_r>-cells.
+        APPEND num_out( lv_abs )   TO <ls_r>-cells.
+        APPEND num_out( lv_short ) TO <ls_r>-cells.
+        APPEND num_out( lv_surp )  TO <ls_r>-cells.
+        APPEND lv_rate_txt         TO <ls_r>-cells.
+        APPEND lv_status           TO <ls_r>-cells.
+        ls_sort-bucket  = 0.
+        ls_sort-primary = SWITCH decfloat34( is_spec-reconcile-sort_by
+                            WHEN 'ABS_DIFF' THEN lv_abs
+                            WHEN 'DIFF'     THEN lv_diff
+                            ELSE                 lv_short ).
+      ELSEIF lv_ok_d = abap_false AND lv_ok_a = abap_true
+         AND <ls_r>-cells[ is_spec-reconcile-demand_count_index ] IS INITIAL.
+        lv_c_stock = lv_c_stock + 1.
+        APPEND ``               TO <ls_r>-cells.
+        APPEND ``               TO <ls_r>-cells.
+        APPEND ``               TO <ls_r>-cells.
+        APPEND ``               TO <ls_r>-cells.
+        APPEND ``               TO <ls_r>-cells.
+        APPEND '仅库存侧有记录' TO <ls_r>-cells.
+        ls_sort-bucket  = 2.
+        ls_sort-primary = 0.
+      ELSE.
+        lv_c_pend = lv_c_pend + 1.
+        APPEND ``       TO <ls_r>-cells.
+        APPEND ``       TO <ls_r>-cells.
+        APPEND ``       TO <ls_r>-cells.
+        APPEND ``       TO <ls_r>-cells.
+        APPEND ``       TO <ls_r>-cells.
+        APPEND '待核实' TO <ls_r>-cells.
+        ls_sort-bucket  = 1.
+        ls_sort-primary = 0.
+      ENDIF.
+      APPEND ls_sort TO lt_sort.
+    ENDLOOP.
+
+    " 6) 全量先计算、后稳定排名(主值降序 + 关联键升序 + 原序)
+    SORT lt_sort BY bucket ASCENDING primary DESCENDING tiekey ASCENDING idx ASCENDING.
+    LOOP AT lt_sort INTO ls_sort.
+      READ TABLE cs_ds-rows INTO DATA(ls_or) INDEX ls_sort-idx.
+      APPEND ls_or TO lt_new_rows.
+    ENDLOOP.
+    cs_ds-rows = lt_new_rows.
+
+    DATA(lv_formula) = `差额 = 需求量 - 可用库存 - 有效在途，缺口 = max(差额, 0)，差异率基数为 0 时显示不可计算`.
+    IF is_spec-reconcile-confirmed_no_transit = abap_true.
+      lv_formula = lv_formula && '（已确认无在途，按零计算）'.
+    ENDIF.
+    cv_note = |{ cv_note }；对账计算({ lv_formula }): 缺口 { lv_c_short } 项, 富余 { lv_c_surp } 项, | &&
+              |平衡 { lv_c_bal } 项, 待核实 { lv_c_pend } 项, 仅库存侧 { lv_c_stock } 项(已按全量计算并稳定排序)|.
+    ev_recon_json = |\{"enabled":true,"formula":{ js( lv_formula ) },| &&
+                    |"sortBy":{ js( is_spec-reconcile-sort_by ) },"rateBase":{ js( is_spec-reconcile-rate_base ) },| &&
+                    |"demandCol":{ js( is_spec-reconcile-demand_col ) },"availCol":{ js( is_spec-reconcile-avail_col ) },| &&
+                    |"transitCol":{ js( is_spec-reconcile-transit_col ) },| &&
+                    |"counters":\{"total":{ lines( cs_ds-rows ) },"shortage":{ lv_c_short },"surplus":{ lv_c_surp },| &&
+                    |"balanced":{ lv_c_bal },"pending":{ lv_c_pend },"stockOnly":{ lv_c_stock },| &&
+                    |"duplicateFanout":{ lv_c_fanout },"unitConflicts":0,"truncatedSources":{ lv_c_trunc }\}\}|.
+
   ENDMETHOD.
 
 
@@ -1606,6 +1974,8 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
              sums       TYPE tt_dec,
              txt        TYPE zcl_ai_odata_shaper=>tt_cells,
              uvals      TYPE zcl_ai_odata_shaper=>tt_cells,
+             invalid    TYPE tt_int,
+             qty_unit   TYPE string,
              has_number TYPE abap_bool,
              mixed      TYPE abap_bool,
              counted    TYPE abap_bool,
@@ -1660,6 +2030,14 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
     CLEAR: es_ds, ev_matched, ev_note, et_non_add.
     READ TABLE it_ds INTO DATA(ls_base) INDEX 1.
     READ TABLE ct_src ASSIGNING FIELD-SYMBOL(<ls_bsrc>) INDEX 1.
+
+    " 来源使用原始字段名，按来源位置绑定到实际输出列，避免同名列和自动后缀串列。
+    DATA(ls_req) = cs_recon.
+    DATA: lv_unit_idx TYPE i, lv_qty_unit TYPE string.
+    IF ls_req-enabled = abap_true.
+      CLEAR: cs_recon-demand_col, cs_recon-avail_col, cs_recon-transit_col.
+      lv_unit_idx = quantity_unit_col( ls_base ).
+    ENDIF.
 
     " 1. 核对关联列并收集主表关联列并集 lt_base_ka
     lv_k = 0.
@@ -1750,17 +2128,27 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
         CONTINUE.
       ENDIF.
       APPEND lv_t TO lt_base_take.
-      APPEND COND i( WHEN ls_col-is_numeric = abap_true THEN 1 ELSE 0 ) TO lt_base_num.
+      APPEND COND i( WHEN ls_req-enabled = abap_true AND is_rate_or_price( ls_col ) = abap_true THEN 2
+                     WHEN ls_col-is_numeric = abap_true THEN 1 ELSE 0 ) TO lt_base_num.
       lv_lbl = COND #( WHEN ls_col-label IS NOT INITIAL THEN ls_col-label ELSE ls_col-name ).
       INSERT norm_label( lv_lbl ) INTO TABLE lt_used.
       APPEND VALUE #( name = unique_name( it_cols = es_ds-columns iv_name = ls_col-name )
                       label = lv_lbl is_numeric = ls_col-is_numeric ) TO es_ds-columns.
+      IF ls_req-enabled = abap_true AND norm_label( ls_col-name ) = norm_label( ls_req-demand_col )
+         AND ls_col-is_numeric = abap_true AND is_rate_or_price( ls_col ) = abap_false.
+        cs_recon-demand_col = es_ds-columns[ lines( es_ds-columns ) ]-name.
+      ENDIF.
     ENDLOOP.
+    IF ls_req-enabled = abap_true AND cs_recon-demand_col IS INITIAL.
+      es_ds-error = '请在需求表中选择有效的需求数量列，不能使用单价、百分比或关联键'.
+      RETURN.
+    ENDIF.
     DATA(lv_cnt0_lbl) = |笔数·{ <ls_bsrc>-name }|.
     INSERT norm_label( lv_cnt0_lbl ) INTO TABLE lt_used.
     APPEND VALUE #( name = unique_name( it_cols = es_ds-columns iv_name = '_CNT_0' )
                     label = lv_cnt0_lbl is_numeric = abap_true ) TO es_ds-columns.
 
+    cs_recon-demand_count_index = lines( es_ds-columns ).
     " 3. 聚合主表
     DATA(lv_bmulti) = abap_false.
     LOOP AT ls_base-rows INTO DATA(ls_bin).
@@ -1775,6 +2163,10 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
         APPEND lv_v TO ls_grp-kcells.
       ENDLOOP.
       IF lv_key IS INITIAL.
+        IF ls_req-enabled = abap_true.
+          es_ds-error = '对账关联列存在空值，请核实来源后重试'.
+          RETURN.
+        ENDIF.
         CONTINUE.
       ENDIF.
       READ TABLE lt_base_grp ASSIGNING <ls_g> WITH TABLE KEY gkey = lv_key.
@@ -1791,6 +2183,16 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
         APPEND lv_key TO lt_base_ord.
       ENDIF.
       <ls_g>-n = <ls_g>-n + 1.
+      IF lv_unit_idx > 0.
+        CLEAR lv_qty_unit.
+        READ TABLE ls_bin-cells INTO lv_qty_unit INDEX lv_unit_idx.
+        lv_qty_unit = to_upper( condense( lv_qty_unit ) ).
+        IF lv_qty_unit IS INITIAL OR ( <ls_g>-qty_unit IS NOT INITIAL AND <ls_g>-qty_unit <> lv_qty_unit ).
+          es_ds-error = '对账数量单位缺失或不一致，请先核对单位'.
+          RETURN.
+        ENDIF.
+        <ls_g>-qty_unit = lv_qty_unit.
+      ENDIF.
       IF <ls_g>-n > 1.
         lv_bmulti = abap_true.
       ENDIF.
@@ -1820,6 +2222,8 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
             <lv_bs> = <lv_bs> + lv_d.
             <ls_g>-has_number = abap_true.
             <ls_g>-txt[ lv_bti ] = lv_v.
+          ELSEIF ls_req-enabled = abap_true AND NOT line_exists( <ls_g>-invalid[ table_line = lv_bti ] ).
+            APPEND lv_bti TO <ls_g>-invalid.
           ENDIF.
         ELSE.
           READ TABLE <ls_g>-txt ASSIGNING FIELD-SYMBOL(<lv_bt>) INDEX lv_bti.
@@ -1865,9 +2269,20 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
         ENDIF.
         INSERT norm_label( lv_lbl ) INTO TABLE lt_used.
         APPEND lv_t TO <ls_part>-take.
-        APPEND COND i( WHEN ls_col-is_numeric = abap_true THEN 1 ELSE 0 ) TO <ls_part>-num.
+        APPEND COND i( WHEN ls_req-enabled = abap_true AND is_rate_or_price( ls_col ) = abap_true THEN 2
+                       WHEN ls_col-is_numeric = abap_true THEN 1 ELSE 0 ) TO <ls_part>-num.
         APPEND VALUE #( name = unique_name( it_cols = es_ds-columns iv_name = |{ ls_col-name }_{ lv_k }| )
                         label = lv_lbl is_numeric = ls_col-is_numeric ) TO es_ds-columns.
+        IF ls_req-enabled = abap_true AND ls_col-is_numeric = abap_true AND is_rate_or_price( ls_col ) = abap_false.
+          DATA(lv_alias) = es_ds-columns[ lines( es_ds-columns ) ]-name.
+          IF lv_src_idx = 2 AND norm_label( ls_col-name ) = norm_label( ls_req-avail_col ).
+            cs_recon-avail_col = lv_alias.
+          ENDIF.
+          IF lv_src_idx = lines( it_ds ) AND ls_req-transit_col IS NOT INITIAL
+             AND norm_label( ls_col-name ) = norm_label( ls_req-transit_col ).
+            cs_recon-transit_col = lv_alias.
+          ENDIF.
+        ENDIF.
         IF ls_col-is_numeric = abap_true.
           APPEND lines( es_ds-columns ) TO <ls_part>-out_num.
         ENDIF.
@@ -1877,6 +2292,14 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
       APPEND VALUE #( name = unique_name( it_cols = es_ds-columns iv_name = |_CNT_{ lv_k }| )
                       label = lv_cntk_lbl is_numeric = abap_true ) TO es_ds-columns.
 
+      IF ls_req-enabled = abap_true.
+        IF cs_recon-avail_col IS INITIAL OR ( lv_src_idx = lines( it_ds ) AND ls_req-transit_col IS NOT INITIAL
+           AND cs_recon-transit_col IS INITIAL ).
+          es_ds-error = '请核对库存或在途来源的原始数量列名，并确保选中数值列，不能使用单价、百分比或关联键'.
+          RETURN.
+        ENDIF.
+        lv_unit_idx = quantity_unit_col( ls_ds ).
+      ENDIF.
       DATA(lv_rmulti) = abap_false.
       LOOP AT ls_ds-rows INTO DATA(ls_rin).
         CLEAR: lv_key, ls_grp.
@@ -1890,6 +2313,10 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
           APPEND lv_v TO ls_grp-kcells.
         ENDLOOP.
         IF lv_key IS INITIAL.
+          IF ls_req-enabled = abap_true.
+            es_ds-error = '对账关联列存在空值，请核实来源后重试'.
+            RETURN.
+          ENDIF.
           CONTINUE.
         ENDIF.
         READ TABLE <ls_part>-grp ASSIGNING <ls_g> WITH TABLE KEY gkey = lv_key.
@@ -1906,6 +2333,16 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
           APPEND lv_key TO <ls_part>-ord.
         ENDIF.
         <ls_g>-n = <ls_g>-n + 1.
+        IF lv_unit_idx > 0.
+          CLEAR lv_qty_unit.
+          READ TABLE ls_rin-cells INTO lv_qty_unit INDEX lv_unit_idx.
+          lv_qty_unit = to_upper( condense( lv_qty_unit ) ).
+          IF lv_qty_unit IS INITIAL OR ( <ls_g>-qty_unit IS NOT INITIAL AND <ls_g>-qty_unit <> lv_qty_unit ).
+            es_ds-error = '对账数量单位缺失或不一致，请先核对单位'.
+            RETURN.
+          ENDIF.
+          <ls_g>-qty_unit = lv_qty_unit.
+        ENDIF.
         IF <ls_g>-n > 1.
           lv_rmulti = abap_true.
         ENDIF.
@@ -1935,6 +2372,8 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
               <lv_rs> = <lv_rs> + lv_d.
               <ls_g>-has_number = abap_true.
               <ls_g>-txt[ lv_rti ] = lv_v.
+            ELSEIF ls_req-enabled = abap_true AND NOT line_exists( <ls_g>-invalid[ table_line = lv_rti ] ).
+              APPEND lv_rti TO <ls_g>-invalid.
             ENDIF.
           ELSE.
             READ TABLE <ls_g>-txt ASSIGNING FIELD-SYMBOL(<lv_rt>) INDEX lv_rti.
@@ -1974,6 +2413,8 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
       READ TABLE lt_base_grp INTO DATA(ls_bg) WITH TABLE KEY gkey = ls_ok-gkey.
       DATA(lv_hit0) = xsdbool( sy-subrc = 0 ).
       DATA(lv_all) = lv_hit0.
+      DATA(lv_have_unit) = lv_hit0.
+      DATA(lv_ref_unit) = COND string( WHEN lv_hit0 = abap_true THEN ls_bg-qty_unit ).
       CLEAR ls_row.
       LOOP AT ls_ok-kcells INTO lv_v.
         APPEND lv_v TO ls_row-cells.
@@ -1984,7 +2425,10 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
           lv_bti = sy-tabix.
           READ TABLE lt_base_num INTO lv_bn INDEX lv_bti.
           READ TABLE ls_bg-txt INTO lv_v INDEX lv_bti.
-          IF lv_bn = 1 AND ls_bg-n > 1 AND lv_v IS NOT INITIAL.
+          " 单价、比例保留单笔值，多笔没有加权口径时留空，不能相加。
+          IF ( lv_bn = 2 AND ls_bg-n > 1 ) OR line_exists( ls_bg-invalid[ table_line = lv_bti ] ).
+            APPEND `` TO ls_row-cells.
+          ELSEIF lv_bn = 1 AND ls_bg-n > 1 AND lv_v IS NOT INITIAL.
             READ TABLE ls_bg-sums INTO lv_d INDEX lv_bti.
             APPEND |{ lv_d STYLE = SIMPLE }| TO ls_row-cells.
           ELSE.
@@ -2021,11 +2465,21 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
           ENDDO.
           CONTINUE.
         ENDIF.
+        IF ls_req-enabled = abap_true.
+          IF lv_have_unit = abap_true AND lv_ref_unit <> <ls_g>-qty_unit.
+            es_ds-error = '同一关联键的需求、库存或在途数量单位不一致，请先核实单位'.
+            RETURN.
+          ENDIF.
+          lv_ref_unit = <ls_g>-qty_unit.
+          lv_have_unit = abap_true.
+        ENDIF.
         LOOP AT <ls_part>-take INTO lv_t.
           lv_rti = sy-tabix.
           READ TABLE <ls_part>-num INTO lv_rn INDEX lv_rti.
           READ TABLE <ls_g>-txt INTO lv_v INDEX lv_rti.
-          IF lv_rn = 1 AND <ls_g>-n > 1 AND lv_v IS NOT INITIAL.
+          IF ( lv_rn = 2 AND <ls_g>-n > 1 ) OR line_exists( <ls_g>-invalid[ table_line = lv_rti ] ).
+            APPEND `` TO ls_row-cells.
+          ELSEIF lv_rn = 1 AND <ls_g>-n > 1 AND lv_v IS NOT INITIAL.
             READ TABLE <ls_g>-sums INTO lv_d INDEX lv_rti.
             APPEND |{ lv_d STYLE = SIMPLE }| TO ls_row-cells.
           ELSE.
@@ -2484,6 +2938,7 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
           lv_stats     TYPE string,
           lv_group     TYPE string,
           lv_edge      TYPE string,
+          lv_recon_js  TYPE string,
           lv_rows_all  TYPE i.
 
     CLEAR rs.
@@ -2661,7 +3116,8 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
                                     ev_matched   = lv_matched
                                     ev_note      = lv_note
                                     et_non_add   = lt_non_add
-                          CHANGING  ct_src       = ls_spec-sources ).
+                          CHANGING  ct_src       = ls_spec-sources
+                                    cs_recon     = ls_spec-reconcile ).
       ELSE.
         combine_join( EXPORTING it_ds      = lt_ds
                                 iv_inner   = ls_spec-inner
@@ -2689,6 +3145,21 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
       LOOP AT lt_keyidx INTO DATA(lv_keyidx).
         ls_comb-columns[ lv_keyidx ]-is_numeric = abap_false.
       ENDLOOP.
+      IF ls_spec-reconcile-enabled = abap_true.
+        apply_reconcile( EXPORTING is_spec       = ls_spec
+                                   it_ds         = lt_ds
+                                   it_src        = ls_spec-sources
+                                   it_keyidx     = lt_keyidx
+                         IMPORTING ev_recon_json = lv_recon_js
+                                   ev_error      = lv_err
+                         CHANGING  cs_ds         = ls_comb
+                                   ct_non_add    = lt_non_add
+                                   cv_note       = lv_note ).
+        IF lv_err IS NOT INITIAL.
+          rs-error = lv_err.
+          RETURN.
+        ENDIF.
+      ENDIF.
     ELSE.
       ls_comb = combine_append( it_ds = lt_ds it_src = ls_spec-sources ).
       lv_note = |{ lines( lt_ds ) } 份结果上下拼成 { lines( ls_comb-rows ) } 行，列按字段名与列标题对齐|.
@@ -2780,6 +3251,7 @@ CLASS zcl_ai_combo_service IMPLEMENTATION.
       ls_run-schema_json  = combo_schema_json( is_ds = ls_comb it_non_add = lt_non_add ).
       ls_run-summary_json = |\{"stats":{ COND string( WHEN lv_stats IS INITIAL THEN `null` ELSE lv_stats ) },| &&
                             |"group":{ lv_group },"edge":{ lv_edge },"matched":{ lv_matched },| &&
+                            COND string( WHEN lv_recon_js IS NOT INITIAL THEN |"reconcile":{ lv_recon_js },| ) &&
                             |"rowsAll":{ lv_rows_all },"note":{ js( lv_note ) }\}|.
     ENDIF.
     ls_run-row_count    = lv_rows_all.

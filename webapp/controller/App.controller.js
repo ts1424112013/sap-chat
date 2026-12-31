@@ -50,8 +50,9 @@ sap.ui.define([
         "zai/chat/controller/mixin/BrowserAgentPanel",
         "zai/chat/controller/mixin/RunTimeline",
         "zai/chat/controller/mixin/McpPanel",
-        "zai/chat/controller/mixin/DirectMediaPanel"
-], function (Controller, JSONModel, Item, MessageToast, MessageBox, CustomListItem, HBox, VBox, Text, Button, Link, FlexItemData, Dialog, Input, InstanceManager, HTML, Storage, ChatService, BrowserAgentService, DirectLlmService, TraceService, Formatter, ChartRenderer, ChartBuilder, ChartFx, AskCard, DataGrid, LingXiMark, LingXiState, OfflineNotice, WelcomeToast, HeroGreeting, UndoToast, SessionGroups, SceneModels, SettingsPanel, EvalPanel, RunTracker, AuthPanel, AuthApprove, CatalogPanel, FioriPanel, SessionMessages, SkillPanel, ResultRestore, ComboPanel, UserAccessPanel, SchedulePanel, BrowserAgentPanel, RunTimeline, McpPanel, DirectMediaPanel) {
+        "zai/chat/controller/mixin/DirectMediaPanel",
+        "zai/chat/controller/mixin/KnowledgePanel"
+], function (Controller, JSONModel, Item, MessageToast, MessageBox, CustomListItem, HBox, VBox, Text, Button, Link, FlexItemData, Dialog, Input, InstanceManager, HTML, Storage, ChatService, BrowserAgentService, DirectLlmService, TraceService, Formatter, ChartRenderer, ChartBuilder, ChartFx, AskCard, DataGrid, LingXiMark, LingXiState, OfflineNotice, WelcomeToast, HeroGreeting, UndoToast, SessionGroups, SceneModels, SettingsPanel, EvalPanel, RunTracker, AuthPanel, AuthApprove, CatalogPanel, FioriPanel, SessionMessages, SkillPanel, ResultRestore, ComboPanel, UserAccessPanel, SchedulePanel, BrowserAgentPanel, RunTimeline, McpPanel, DirectMediaPanel, KnowledgePanel) {
         "use strict";
 
         /**
@@ -158,7 +159,9 @@ sap.ui.define([
                                 jumpVisible: false,             // "回到底部"浮钮
                                 // ---- 20261229：图片粘贴（视觉识别）与前端直连流式 ----
                                 pendingImages: [],
-                                direct: { on: false, endpointUrl: "", apiKey: "", authType: "", apiModel: "" }
+                                direct: { on: false, endpointUrl: "", apiKey: "", authType: "", apiModel: "" },
+                                // ---- 20261231：公司知识协作三态选择 ----
+                                kb: { visible: false, enabled: false, auto: false, adapter: "CHAT", kbModelId: "", defaultMode: "OFF", turnMode: "OFF", label: "公司知识" }
                         });
                         this.getView().setModel(oChatModel, "chat");
 
@@ -385,6 +388,8 @@ sap.ui.define([
                         this._baInit();
                         // 20261229：前端直连流式设置
                         if (this._dlInit) { this._dlInit(); }
+                        // 20261231：公司知识服务能力探测与三态入口
+                        if (this._kbInit) { this._kbInit(); }
                         var oUser = ChatService.getAppUser();
                         // V16：侧栏底部用户信息（头像缩写取账号，SAP 账号均为拉丁字母）
                         var oSettings = this.getView().getModel("settings");
@@ -792,6 +797,18 @@ sap.ui.define([
                                 }
                         }
 
+                        // 20261231：显式「只查知识」在普通对话与 Agent 模式通用，零业务工具且不依赖主模型启用
+                        var sKbMode = this._kbTurnMode ? this._kbTurnMode() : "OFF";
+                        if (sKbMode === "ONLY" && this._kbSendOnly) {
+                                if (!sText) {
+                                        MessageToast.show("只查公司知识需要输入文字问题");
+                                        return;
+                                }
+                                this._flySendPlane();
+                                this._kbSendOnly({ displayText: sText });
+                                return;
+                        }
+
                         // ---------- V12/V13：按当前会话模式分流 ----------
                         var oCtx = oChatModel.getProperty("/currentSession") || {};
                         if (oCtx.mode === "AGENT") {
@@ -1079,6 +1096,9 @@ sap.ui.define([
                         var sCid = bAgent ? this._newSessionId() : "";
                         // 20261107：Agent 工作区开了「浏览器引擎」→ 在浏览器里跑 Deep Agents（BrowserAgentPanel._baSend，结果同形）
                         var bBrowser = bBrowserRun;
+                        // 20261231：捕获本轮公司知识模式并立即恢复系统默认（手动选择仅影响本轮）
+                        var sKbTurnMode = this._kbTurnMode && oChatModel.getProperty("/kb/visible") ? this._kbTurnMode() : "";
+                        if (this._kbResetTurnMode) { this._kbResetTurnMode(); }
                         var oSendArgs = {
                                 mode: oCfg.mode,
                                 agentType: oCfg.agentType,
@@ -1094,6 +1114,7 @@ sap.ui.define([
                                 // 20261011：会话场景（新会话首条消息写入后端，之后以后端为准）
                                 scene: bAgent ? this._normScene(oCfg.agentType) : "",
                                 skillId: bAgent ? this._skillRequestId() : "",
+                                kbMode: sKbTurnMode,
                                 think: bThinkBtn ? (bThinkNow ? "X" : "N") : ""
                         };
 
@@ -1200,6 +1221,11 @@ sap.ui.define([
                                                 if (oAnalysisLater) {
                                                         that._attachAnalysisLater(oPending, iAssistantIdx, oAnalysisLater);
                                                 }
+                                                if (oRes && oRes.kbEvidence && that._kbEvidenceHtml) {
+                                                        oChatModel.setProperty("/messages/" + iAssistantIdx + "/kbEvidence", oRes.kbEvidence);
+                                                        oChatModel.setProperty("/messages/" + iAssistantIdx + "/kbHtml",
+                                                                that._kbEvidenceHtml(oRes.kbEvidence, { onlyMode: false, question: oCfg.question || "" }));
+                                                }
                                                 if (oChoice) {
                                                         that._attachChoices(oPending, iAssistantIdx, oChoice.options);
                                                 }
@@ -1219,6 +1245,11 @@ sap.ui.define([
                                                 .then(function () {
                                                         if (oAnalysisLater) {
                                                                 that._attachAnalysisLater(oPending, iAssistantIdx, oAnalysisLater);
+                                                        }
+                                                        if (oRes && oRes.kbEvidence && that._kbEvidenceHtml && fnIsCurrent()) {
+                                                                oChatModel.setProperty("/messages/" + iAssistantIdx + "/kbEvidence", oRes.kbEvidence);
+                                                                oChatModel.setProperty("/messages/" + iAssistantIdx + "/kbHtml",
+                                                                        that._kbEvidenceHtml(oRes.kbEvidence, { onlyMode: false, question: oCfg.question || "" }));
                                                         }
                                                         if (oChoice) {
                                                                 that._attachChoices(oPending, iAssistantIdx, oChoice.options);
@@ -1728,8 +1759,12 @@ sap.ui.define([
                                         if (!oDs.rows.length) {
                                                 s += '<div class="analysisDsEmpty">' + esc(oRB.getText("analysisEmpty")) + "</div>";
                                         } else {
+                                                var bTraceable = !!(DataGrid.hasTraceMeta && DataGrid.hasTraceMeta(oDs));
                                                 s += DataGrid.tableHtml(oDs.columns, bPreview ? oDs.rows.slice(0, DataGrid.PREVIEW_ROWS) : oDs.rows,
-                                                        { cls: "analysisTable" });
+                                                        { cls: "analysisTable", traceable: bTraceable });
+                                                if (bTraceable) {
+                                                        s += '<div class="dgTraceHost" data-ds="' + iDs + '"></div>';
+                                                }
                                                 // V16：不自动画图 —— 工具条由用户选择；后端推荐的图形仅作提示
                                                 var oHint = that._chartHint(oAnalysis, oDs);
                                                 // 20261104：结果卡（有结果号的报表执行 / Fiori 结果）可以「设为定时」；
@@ -1903,6 +1938,7 @@ sap.ui.define([
                         this._sAbortToken = this._sStreamToken;
                         this._sStreamToken = "";
                         if (this._dlStop) { this._dlStop(); }
+                        if (this._kbStop) { this._kbStop(); }
                         var sBrowserProgress = this._baStop();  // 浏览器引擎中断时立即保留进度
                         this._stopThinkingTicker();   // V13：Agent 等待期思考状态一并停止
                         if (this._mSessRun) {
@@ -1949,6 +1985,7 @@ sap.ui.define([
                 _releaseBusy: function () {
                         this._sStreamToken = "";
                         if (this._dlStop) { this._dlStop(); }
+                        if (this._kbStop) { this._kbStop(); }
                         this._stopThinkingTicker();
                         var oChatModel = this.getView().getModel("chat");
                         if (oChatModel.getProperty("/busy")) {
@@ -3005,6 +3042,14 @@ sap.ui.define([
                                         sanitizeContent: false
                                 }));
 
+                                // 20261231：公司知识出处卡片 / 状态提示条 / 反馈条（独立于数据集附加区，避免重绘覆盖）
+                                oCol.addItem(new HTML({
+                                        content: "{chat>kbHtml}",
+                                        visible: "{= !!${chat>kbHtml} }",
+                                        preferDOM: false,
+                                        sanitizeContent: false
+                                }));
+
                                 // V16：内联确认卡（报表参数 / 意图澄清），宿主按消息 uid 登记
                                 var oAskHost = new VBox({ visible: false }).addStyleClass("askHost");
                                 this._mAskHosts = this._mAskHosts || {};
@@ -3972,6 +4017,7 @@ sap.ui.define([
                                 // V16：稳定标识（数据工具条/内联卡片/运行步骤条按 uid 定位条目，不依赖下标）
                                 uid: "m" + this._newSessionId().substring(0, 12),
                                 extraHtml: "",
+                                kbHtml: "",
                                 runHtml: "",
                                 ask: null,
                                 waiting: false,
@@ -4654,7 +4700,7 @@ sap.ui.define([
                                 kind: "params",
                                 state: "open",
                                 title: oRB.getText("askParamsTitle"),
-                                subtitle: [oTask.tcode, oTask.reportId].filter(Boolean).join(" · "),
+                                subtitle: [oTask.tcode, oTask.reportId].filter(function (v, i, a) { return v && a.indexOf(v) === i; }).join(" · "),
                                 params: aPending,
                                 // 20261105（联合分析 #01 报表接力）：后端预填的值（上一份结果带入的多值 + 同名参数）与来源说明；
                                 // 20261105：再叠上本机草稿（用户填过的值优先）
@@ -5278,7 +5324,28 @@ sap.ui.define([
                         document.body.addEventListener("click", function (oEv) {
                                 var oBtn = oEv.target && oEv.target.closest ? oEv.target.closest("button[data-act]") : null;
                                 if (!oBtn) {
+                                        var oTr = oEv.target && oEv.target.closest ? oEv.target.closest(".msgExtra tr.dgTraceRow[data-ridx]") : null;
+                                        if (oTr) {
+                                                var oExtraHost = oTr.closest(".msgExtra[data-uid]");
+                                                var oDsBox = oTr.closest(".analysisDs");
+                                                var oTraceHost = oDsBox && oDsBox.querySelector(".dgTraceHost");
+                                                if (oExtraHost && oTraceHost && DataGrid.rowTraceHtml) {
+                                                        var oHitRow = that._entryByUid(oExtraHost.getAttribute("data-uid"));
+                                                        var iDsIdx = parseInt(oTraceHost.getAttribute("data-ds") || "0", 10);
+                                                        var iRidx = parseInt(oTr.getAttribute("data-ridx") || "-1", 10);
+                                                        var oDsObj = oHitRow && oHitRow.entry && oHitRow.entry.analysis && oHitRow.entry.analysis.datasets && oHitRow.entry.analysis.datasets[iDsIdx];
+                                                        if (oDsObj && iRidx >= 0 && oDsObj.rows && oDsObj.rows[iRidx]) {
+                                                                oTraceHost.innerHTML = DataGrid.rowTraceHtml(oDsObj, oDsObj.rows[iRidx], iRidx);
+                                                        }
+                                                }
+                                                return;
+                                        }
                                         that._maybeSkipStream(oEv.target);
+                                        return;
+                                }
+                                if (oBtn.getAttribute("data-act") === "close-trace") {
+                                        var oCloseHost = oBtn.closest(".dgTraceHost");
+                                        if (oCloseHost) { oCloseHost.innerHTML = ""; }
                                         return;
                                 }
                                 var oHost = oBtn.closest("[data-uid]");
@@ -5598,5 +5665,5 @@ sap.ui.define([
                 hasText: function (s) {
                         return !!(s && s.length);
                 }
-        }, SceneModels, SettingsPanel, EvalPanel, RunTracker, AuthPanel, AuthApprove, CatalogPanel, FioriPanel, SessionMessages, SkillPanel, ResultRestore, ComboPanel, UserAccessPanel, SchedulePanel, BrowserAgentPanel, RunTimeline, McpPanel, DirectMediaPanel));
+        }, SceneModels, SettingsPanel, EvalPanel, RunTracker, AuthPanel, AuthApprove, CatalogPanel, FioriPanel, SessionMessages, SkillPanel, ResultRestore, ComboPanel, UserAccessPanel, SchedulePanel, BrowserAgentPanel, RunTimeline, McpPanel, DirectMediaPanel, KnowledgePanel));
 });

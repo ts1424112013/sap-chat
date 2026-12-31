@@ -612,6 +612,12 @@ CLASS zcl_ai_result_query IMPLEMENTATION.
             ENDIF.
           ENDLOOP.
         ENDIF.
+        IF ( ls_m-agg = 'SUM' OR ls_m-agg = 'AVG' )
+           AND ( ls_mc-name = '_DIFF_RATE' OR ls_mc-label CS '差异率' OR ls_mc-label CS '单价'
+                 OR ls_mc-label CS '單價' OR ls_mc-label CS '占比' OR ls_mc-label CS '%' ).
+          ev_error = |列「{ col_label( is_ds = is_ds iv_ci = ls_m-ci ) }」属于单价或百分比/比率列，不得直接做 { to_lower( ls_m-agg ) }；请按数量/金额列分别汇总后再算比率。|.
+          RETURN.
+        ENDIF.
         IF ( ls_m-agg = 'SUM' OR ls_m-agg = 'AVG' ) AND ls_mc-is_numeric = abap_false.
           ev_error = |列「{ col_label( is_ds = is_ds iv_ci = ls_m-ci ) }」不是数值列, 不能 { to_lower( ls_m-agg ) }; | &&
                      |可以用 count / count_distinct / max / min|.

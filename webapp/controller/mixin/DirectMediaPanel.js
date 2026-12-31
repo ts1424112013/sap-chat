@@ -104,8 +104,12 @@ sap.ui.define([
 		},
 
 		_dlResolve: function (sModelId, bThinkOn, oServerDirect) {
+			var sKbId = this._kbModelId ? this._kbModelId() : "";
+			if (sKbId && String(sModelId || "").toUpperCase() === sKbId) {
+				return { enabled: false, blockedKb: true };
+			}
 			var oCur = this.getView().getModel("chat").getProperty("/direct") || {};
-			return DirectLlmService.resolveConfig({
+			var oResolved = DirectLlmService.resolveConfig({
 				user: this._dlUser(),
 				prefs: {
 					enabled: !!oCur.on,
@@ -119,6 +123,7 @@ sap.ui.define([
 				thinkOn: bThinkOn,
 				thinkMode: ChatService.thinkModeOf ? ChatService.thinkModeOf(sModelId) : ""
 			});
+			return oResolved;
 		},
 
 		/**
@@ -134,7 +139,6 @@ sap.ui.define([
 			var oAbort = new AbortController();
 			this._oDirectAbort = oAbort;
 
-			var aHist = this._dlChatHistory(oPending.uid);
 			var sSys = "你是「灵犀」，公司内部 SAP 智能业务助手。请用清晰简洁的中文回答用户问题；如用户附带了图片，请仔细识别图片中的信息（如报错截图、界面字段、料号、单据等）并结合 SAP 业务知识解答。";
 
 			// 先尝试从 SAP 补全当前模型直连参数（若后端开启了 BRUN_DIRECT_KEY 或 /Models 未缓存完整字段）
@@ -199,7 +203,8 @@ sap.ui.define([
 			return pCfg.then(function (oDirectCfg) {
 				return DirectLlmService.streamChat({
 					config: oDirectCfg,
-					history: aHist,
+					// 旧消息和摘要没有可靠的来源标记，自定义端点只发当前轮。
+					history: oDirectCfg.isCustomEndpoint ? [] : that._dlChatHistory(oPending.uid),
 					question: oSendArgs.question,
 					images: oSendArgs.images || [],
 					systemPrompt: sSys,

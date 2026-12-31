@@ -2641,3 +2641,122 @@ button.rtDsSummary:hover { text-decoration: underline; }
 /* 设置页：前端直连模型配置卡 */
 .directSetCard { margin-top: .55rem; }
 .directCfgForm { margin-top: .55rem; padding-top: .55rem; border-top: 1px solid var(--line); gap: .45rem; }
+
+/* =====================================================================
+ * 20261231 公司知识协作入口 / 出处卡片 / 状态条 / 脱敏反馈 / 行级对账追溯
+ * ===================================================================== */
+.kbPillAuto .sapMBtnInner { background: var(--accent-soft) !important; border-color: color-mix(in srgb, var(--accent) 42%, transparent) !important; }
+.kbPillAuto .sapMBtnIcon, .kbPillAuto .sapMBtnContent bdi { color: var(--accent) !important; font-weight: 600; }
+.kbPillOnly .sapMBtnInner { background: rgba(16, 185, 129, .12) !important; border-color: rgba(16, 185, 129, .45) !important; }
+.kbPillOnly .sapMBtnIcon, .kbPillOnly .sapMBtnContent bdi { color: #047857 !important; font-weight: 600; }
+[data-theme="dark"] .kbPillOnly .sapMBtnIcon, [data-theme="dark"] .kbPillOnly .sapMBtnContent bdi { color: #34D399 !important; }
+.kbPillOff .sapMBtnInner { opacity: .82; }
+
+.kbPanel {
+        margin: .6rem 0 .2rem;
+        display: flex; flex-direction: column; gap: .45rem;
+        font-size: .8rem; line-height: 1.55; color: var(--text);
+}
+.kbModeTag {
+        display: inline-flex; align-self: flex-start; align-items: center;
+        padding: .16rem .55rem; border-radius: 999px;
+        background: rgba(16, 185, 129, .12); color: #047857;
+        font-size: .72rem; font-weight: 600;
+}
+[data-theme="dark"] .kbModeTag { color: #34D399; background: rgba(52, 211, 153, .14); }
+
+.kbSec { display: flex; flex-direction: column; gap: .36rem; }
+.kbSecTitle { font-size: .74rem; font-weight: 650; color: var(--text-2); }
+.kbSrcCard {
+        border: 1px solid var(--line); border-radius: 10px; background: var(--surface);
+        overflow: hidden; transition: border-color .15s;
+}
+.kbSrcCard:hover { border-color: var(--line-strong); }
+.kbSrcHead {
+        display: flex; flex-wrap: wrap; align-items: center; gap: .38rem;
+        padding: .44rem .68rem; cursor: pointer; list-style: none; user-select: none;
+}
+.kbSrcHead::-webkit-details-marker { display: none; }
+.kbRef {
+        font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: .72rem; font-weight: 700;
+        color: var(--accent); background: var(--accent-soft); padding: .04rem .36rem; border-radius: 6px;
+}
+.kbKind {
+        font-size: .68rem; font-weight: 600; padding: .05rem .4rem; border-radius: 999px;
+}
+.kbKindPolicy { background: rgba(37, 99, 235, .12); color: #1D4ED8; }
+.kbKindCase { background: rgba(217, 119, 6, .13); color: #B45309; }
+.kbKindDoc { background: var(--hover); color: var(--text-2); }
+[data-theme="dark"] .kbKindPolicy { color: #93C5FD; background: rgba(59, 130, 246, .18); }
+[data-theme="dark"] .kbKindCase { color: #FCD34D; background: rgba(245, 158, 11, .16); }
+.kbSrcTitle { font-weight: 600; color: var(--text); flex: 1 1 auto; min-width: 8rem; }
+.kbSrcMeta { font-size: .71rem; color: var(--sub); font-family: ui-monospace, "SF Mono", Consolas, monospace; }
+.kbSrcBody {
+        padding: .42rem .68rem .58rem; border-top: 1px solid var(--line); background: var(--bg);
+        display: flex; flex-direction: column; gap: .3rem;
+}
+.kbSrcScope { font-size: .72rem; color: var(--sub); }
+.kbSrcExcerpt { font-size: .77rem; color: var(--text-2); white-space: pre-wrap; }
+.kbSrcLink { align-self: flex-start; font-size: .74rem; font-weight: 600; color: var(--accent); text-decoration: none; }
+.kbSrcLink:hover { text-decoration: underline; }
+
+.kbBanner {
+        padding: .5rem .72rem; border-radius: 10px; border: 1px solid var(--line);
+        font-size: .77rem; line-height: 1.55;
+}
+.kbBannerWarn { background: rgba(245, 158, 11, .10); border-color: rgba(217, 119, 6, .35); color: #92400E; }
+.kbBannerNeutral { background: var(--bg); color: var(--text-2); }
+.kbBannerMuted { background: var(--hover); color: var(--sub); }
+.kbBannerErr { background: rgba(239, 68, 68, .08); border-color: rgba(239, 68, 68, .30); color: #B91C1C; }
+[data-theme="dark"] .kbBannerWarn { color: #FDE68A; background: rgba(245, 158, 11, .14); }
+[data-theme="dark"] .kbBannerErr { color: #FCA5A5; background: rgba(239, 68, 68, .14); }
+
+.kbVerifyRow {
+        display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem;
+        padding: .46rem .7rem; border-radius: 10px;
+        background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+}
+.kbVerifyText { font-size: .76rem; color: var(--text-2); }
+.kbVerifyBtn {
+        font: inherit; font-size: .75rem; font-weight: 600; padding: .24rem .7rem; border-radius: 999px;
+        border: 1px solid var(--accent); background: var(--surface); color: var(--accent);
+        cursor: pointer; transition: background .15s, color .15s;
+}
+.kbVerifyBtn:hover { background: var(--accent); color: #fff; }
+[data-theme="dark"] .kbVerifyBtn:hover { color: #0B1220; }
+
+.kbFbRow {
+        display: flex; flex-wrap: wrap; align-items: center; gap: .36rem;
+        padding-top: .15rem; font-size: .73rem; color: var(--sub);
+}
+.kbFbLbl { margin-right: .2rem; }
+.kbFbBtn {
+        font: inherit; font-size: .72rem; padding: .16rem .56rem; border-radius: 999px;
+        border: 1px solid var(--line-strong); background: var(--surface); color: var(--text-2);
+        cursor: pointer; transition: border-color .14s, color .14s, background .14s;
+}
+.kbFbBtn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.kbFbBtn:disabled { opacity: .55; cursor: default; }
+.kbFbBtn.is-picked { opacity: 1; border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+/* 行级对账追溯面板（DataGrid 查看器与消息预览表格共用） */
+.dgTraceRow { cursor: pointer; transition: background .12s; }
+.dgTraceRow:hover td { background: color-mix(in srgb, var(--accent) 7%, transparent) !important; }
+.dgTraceHost:empty { display: none; }
+.dgTracePanel {
+        margin: .45rem 0 .2rem; padding: .62rem .78rem;
+        border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+        border-radius: 10px; background: var(--surface); font-size: .76rem; color: var(--text);
+        display: flex; flex-direction: column; gap: .48rem;
+}
+.dgTraceHead { display: flex; align-items: center; justify-content: space-between; gap: .5rem; font-size: .8rem; }
+.dgTraceSec { display: flex; flex-direction: column; gap: .2rem; }
+.dgTraceLbl { font-size: .71rem; font-weight: 650; color: var(--sub); }
+.dgTraceSub { font-size: .75rem; color: var(--text-2); }
+.dgTraceCounters { font-size: .73rem; color: var(--accent); font-variant-numeric: tabular-nums; }
+.dgTraceSrc { font-size: .74rem; color: var(--text-2); }
+.dgTraceSrc code { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: .71rem; background: var(--hover); padding: .04rem .3rem; border-radius: 4px; }
+.dgTraceGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr)); gap: .32rem .6rem; }
+.dgTraceKv { display: flex; flex-direction: column; padding: .26rem .42rem; border-radius: 7px; background: var(--bg); border: 1px solid var(--line); }
+.dgTraceK { font-size: .68rem; color: var(--sub); }
+.dgTraceV { font-size: .76rem; font-weight: 600; color: var(--text); word-break: break-all; }

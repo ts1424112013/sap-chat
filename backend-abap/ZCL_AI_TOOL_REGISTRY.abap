@@ -88,19 +88,23 @@ CLASS zcl_ai_tool_registry DEFINITION
                " V15.1: 代码分析场景只读工具
                gc_tool_read_source   TYPE string VALUE 'read_program_source',
                " V15.9: 数据分析里调用已登记函数
-               gc_tool_call_func     TYPE string VALUE 'call_function'.
+               gc_tool_call_func     TYPE string VALUE 'call_function',
+               " V15.13: 公司知识问答只读工具(独立授权, 不进入业务模块白名单)
+               gc_tool_search_kb     TYPE string VALUE 'search_sap_knowledge'.
 
     " 参数类型枚举(强类型 Schema, 值格式由 GUARD 逐一校验):
     "   PLANT     工厂 4 位字母数字
     "   MATERIAL  料号 ≤18 位大写字母数字/-_., 调用前统一 TO_UPPER
     "   DATE      过账日期 YYYYMMDD(8 位数字, ABAP 解析为 DATS)
     "   TEXT      受限短文本(≤40 字符, 不进 SQL, 仅检索提示)
-    "   LONGTEXT  长文本(≤4000 字符, 保留大小写, 供 run_sql 的 SQL 语句)
+    "   RAWTEXT   原样编码/短句(≤120 字符, 保留大小写与前导零, 超长拒绝不静默截断)
+    "   LONGTEXT  长文本(≤4000 字符, 保留大小写, 供 run_sql / 知识查询)
     TYPES: ty_param_type TYPE c LENGTH 10.
     CONSTANTS: gc_pt_plant     TYPE ty_param_type VALUE 'PLANT',
                gc_pt_material  TYPE ty_param_type VALUE 'MATERIAL',
                gc_pt_date      TYPE ty_param_type VALUE 'DATE',
                gc_pt_text      TYPE ty_param_type VALUE 'TEXT',
+               gc_pt_rawtext   TYPE ty_param_type VALUE 'RAWTEXT',
                gc_pt_longtext  TYPE ty_param_type VALUE 'LONGTEXT'.
 
     TYPES: BEGIN OF ty_param_spec,
@@ -172,13 +176,15 @@ CLASS zcl_ai_tool_registry IMPLEMENTATION.
 
     " ---- 2) get_stock_snapshot: 当前库存快照(MARD) ----
     CLEAR lt_p.
-    APPEND VALUE #( name = 'plant'    ptype = gc_pt_plant    required = abap_true  ) TO lt_p.
-    APPEND VALUE #( name = 'material' ptype = gc_pt_material required = abap_true  ) TO lt_p.
-    APPEND VALUE #( name = 'lgort'    ptype = gc_pt_text     required = abap_false ) TO lt_p.
+    APPEND VALUE #( name = 'plant'     ptype = gc_pt_plant    required = abap_true  ) TO lt_p.
+    APPEND VALUE #( name = 'material'  ptype = gc_pt_material required = abap_true  ) TO lt_p.
+    APPEND VALUE #( name = 'lgort'     ptype = gc_pt_text     required = abap_false ) TO lt_p.
+    APPEND VALUE #( name = 'materials' ptype = gc_pt_longtext required = abap_false ) TO lt_p.
     APPEND VALUE #(
       tool_id     = 'get_stock_snapshot'
       description = '返回指定工厂、料号的当前库位库存与库存类型汇总(非限制/质检/冻结/退货/在转), '
-                    && '支持可选 lgort(仓码/库存地点)精确筛选, 含批次管理标志。库存为查询时点快照, 无时间维度。'
+                    && '支持可选 lgort(仓码/库存地点)精确筛选与可选 materials(逗号分隔多料号批量查), '
+                    && '含 scope/lgort/queriedAt/recordStatus 范围与状态口径。库存为查询时点快照, 无时间维度。'
       params      = lt_p
       read_only   = abap_true ) TO rt_tools.
 
@@ -187,10 +193,11 @@ CLASS zcl_ai_tool_registry IMPLEMENTATION.
     APPEND VALUE #( name = 'plant'        ptype = gc_pt_plant    required = abap_true  ) TO lt_p.
     APPEND VALUE #( name = 'material'     ptype = gc_pt_material required = abap_true  ) TO lt_p.
     APPEND VALUE #( name = 'posting_date' ptype = gc_pt_date     required = abap_false ) TO lt_p.
+    APPEND VALUE #( name = 'lgort'        ptype = gc_pt_text     required = abap_false ) TO lt_p.
     APPEND VALUE #(
       tool_id     = 'get_daily_movement'
       description = '返回指定过账日期的收发汇总: 按移动类型(BWART)/借贷标识(SHKZG S借H贷)/单位(MEINS) '
-                    && '汇总数量。不传 posting_date 时默认当天。空结果=当天无收发, 是有效业务事实。'
+                    && '汇总数量, 支持可选 lgort(库位)过滤。不传 posting_date 默认当天, 不传 lgort 按工厂汇总。空结果是有效业务事实。'
       params      = lt_p
       read_only   = abap_true ) TO rt_tools.
 
@@ -338,6 +345,19 @@ CLASS zcl_ai_tool_registry IMPLEMENTATION.
                     && 'args: {"name":"<程序名/事务码/类名/函数模块名, 如 ZRMM_IDP_0702 或 ZDPMM702 或 Z_AI_ODATA_GET>","keyword":"<可选, 要找的文字>","start_line":"<可选, 起始行号, 默认 1>"}'
       params      = lt_p
       read_only   = abap_true ) TO rt_tools.
+
+    " V15.13: search_sap_knowledge —— 公司 SAP 知识问答(只读; 独立授权, 不进业务模块白名单)
+    IF zcl_ai_kb_service=>auto_tool_enabled( ) = abap_true.
+      CLEAR lt_p.
+      APPEND VALUE #( name = 'query'      ptype = gc_pt_longtext required = abap_true  ) TO lt_p.
+      APPEND VALUE #( name = 'module'     ptype = gc_pt_rawtext  required = abap_false ) TO lt_p.
+      APPEND VALUE #( name = 'error_code' ptype = gc_pt_rawtext  required = abap_false ) TO lt_p.
+      APPEND VALUE #(
+        tool_id     = gc_tool_search_kb
+        description = zcl_ai_kb_service=>tool_description( )
+        params      = lt_p
+        read_only   = abap_true ) TO rt_tools.
+    ENDIF.
 
   ENDMETHOD.
 

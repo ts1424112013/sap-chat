@@ -172,6 +172,35 @@ CLASS zcl_ai_llm_client DEFINITION
                 ev_elapsed TYPE i
                 ev_usage   TYPE ty_usage.
 
+    " V1.9(20261231): 知识检索结构化来源行(仅解析服务真实返回的字段, 不从正文虚构)
+    TYPES: BEGIN OF ty_kb_source,
+             doc_id   TYPE string,
+             title    TYPE string,
+             kind     TYPE string,
+             revision TYPE string,
+             scope    TYPE string,
+             url      TYPE string,
+             excerpt  TYPE string,
+             active   TYPE abap_bool,
+           END OF ty_kb_source.
+    TYPES tt_kb_source TYPE STANDARD TABLE OF ty_kb_source WITH DEFAULT KEY.
+
+    " V1.9: 知识服务专用单次调用(返回响应原文供 SEARCH 适配解析真实出处, 不重试)
+    CLASS-METHODS kb_query
+      IMPORTING is_cfg      TYPE zai_model_cfg
+                it_messages TYPE tt_messages
+      EXPORTING ev_content  TYPE string
+                ev_raw_resp TYPE string
+                ev_code     TYPE i
+                ev_elapsed  TYPE i
+                ev_error    TYPE string.
+
+    " V1.9: 从知识服务原始 JSON 提取真实来源列表(sources / documents / citations)
+    CLASS-METHODS parse_kb_sources
+      IMPORTING iv_raw_json TYPE string
+                iv_top_k    TYPE i DEFAULT 5
+      RETURNING VALUE(rt)   TYPE tt_kb_source.
+
   PROTECTED SECTION.
   PRIVATE SECTION.
 
@@ -951,6 +980,305 @@ CLASS zcl_ai_llm_client IMPLEMENTATION.
     IF ev_error IS INITIAL.
       ev_usage = parse_usage( ev_resp ).
     ENDIF.
+
+  ENDMETHOD.
+
+
+  METHOD kb_query.
+
+    DATA: lo_http   TYPE REF TO if_http_client,
+          lv_body   TYPE string,
+          lv_reason TYPE string,
+          lv_t1     TYPE i,
+          lv_t2     TYPE i,
+          lx        TYPE REF TO cx_root.
+
+    CLEAR: ev_content, ev_raw_resp, ev_code, ev_elapsed, ev_error.
+
+    IF is_cfg-endpoint_url IS INITIAL AND is_cfg-destination IS INITIAL.
+      ev_error = '知识模型缺少 ENDPOINT_URL / DESTINATION(ZAI_MODEL_CFG)'.
+      RETURN.
+    ENDIF.
+    IF is_cfg-endpoint_url IS NOT INITIAL
+       AND is_cfg-endpoint_url NP 'http://*'
+       AND is_cfg-endpoint_url NP 'https://*'.
+      ev_error = |ENDPOINT_URL 必须以 http:// 或 https:// 开头: { is_cfg-endpoint_url }|.
+      RETURN.
+    ENDIF.
+
+    DATA(lv_max) = is_cfg-max_tokens.
+    IF lv_max <= 0.
+      lv_max = 2048.
+    ENDIF.
+    IF is_cfg-model_type = 'OLLAMA'.
+      DATA(ls_ol) = VALUE ty_ol_body(
+        model    = is_cfg-api_model
+        messages = it_messages
+        stream   = abap_false ).
+      ls_ol-options-temperature = '0.2'.
+      ls_ol-options-num_predict = lv_max.
+      lv_body = /ui2/cl_json=>serialize(
+                  data          = ls_ol
+                  compress      = abap_false
+                  name_mappings = VALUE #( ( abap = 'MODEL'       json = 'model' )
+                                           ( abap = 'MESSAGES'    json = 'messages' )
+                                           ( abap = 'STREAM'      json = 'stream' )
+                                           ( abap = 'OPTIONS'     json = 'options' )
+                                           ( abap = 'TEMPERATURE' json = 'temperature' )
+                                           ( abap = 'NUM_PREDICT' json = 'num_predict' )
+                                           ( abap = 'ROLE'        json = 'role' )
+                                           ( abap = 'CONTENT'     json = 'content' ) ) ).
+    ELSE.
+      DATA(ls_oai) = VALUE ty_oai_body(
+        model       = is_cfg-api_model
+        messages    = it_messages
+        stream      = abap_false
+        temperature = '0.2'
+        max_tokens  = lv_max ).
+      lv_body = /ui2/cl_json=>serialize(
+                  data          = ls_oai
+                  compress      = abap_false
+                  name_mappings = VALUE #( ( abap = 'MODEL'       json = 'model' )
+                                           ( abap = 'MESSAGES'    json = 'messages' )
+                                           ( abap = 'STREAM'      json = 'stream' )
+                                           ( abap = 'TEMPERATURE' json = 'temperature' )
+                                           ( abap = 'MAX_TOKENS'  json = 'max_tokens' )
+                                           ( abap = 'ROLE'        json = 'role' )
+                                           ( abap = 'CONTENT'     json = 'content' ) ) ).
+    ENDIF.
+
+    DATA(lv_timeout) = is_cfg-timeout_sec.
+    IF lv_timeout <= 0.
+      lv_timeout = 10.
+    ENDIF.
+
+    GET RUN TIME FIELD lv_t1.
+    TRY.
+        IF is_cfg-destination IS NOT INITIAL.
+          cl_http_client=>create_by_destination(
+            EXPORTING destination = CONV rfcdest( is_cfg-destination )
+            IMPORTING client      = lo_http ).
+        ELSE.
+          cl_http_client=>create_by_url(
+            EXPORTING url     = CONV #( is_cfg-endpoint_url )
+            IMPORTING client  = lo_http ).
+        ENDIF.
+      CATCH cx_root INTO lx.
+        ev_error = |创建知识服务 HTTP 客户端失败: { lx->get_text( ) }|.
+        RETURN.
+    ENDTRY.
+
+    lo_http->request->set_method( if_http_request=>co_request_method_post ).
+    lo_http->request->set_header_field( name  = 'Content-Type'
+                                        value = 'application/json; charset=utf-8' ).
+    CASE is_cfg-auth_type.
+      WHEN 'BEARER'.
+        lo_http->request->set_header_field( name  = 'Authorization'
+                                            value = |Bearer { is_cfg-api_key }| ).
+      WHEN 'X_API_KEY'.
+        lo_http->request->set_header_field( name  = 'x-api-key'
+                                            value = is_cfg-api_key ).
+      WHEN OTHERS.
+    ENDCASE.
+    lo_http->request->set_cdata( lv_body ).
+
+    lo_http->send( EXPORTING timeout = lv_timeout
+                   EXCEPTIONS http_communication_failure = 1
+                              http_invalid_state          = 2
+                              http_processing_failed      = 3
+                              OTHERS                      = 4 ).
+    IF sy-subrc <> 0.
+      ev_error = |发送知识请求失败(subrc={ sy-subrc })|.
+    ELSE.
+      lo_http->receive( EXCEPTIONS http_communication_failure = 1
+                                   http_invalid_state          = 2
+                                   http_processing_failed      = 3
+                                   OTHERS                      = 4 ).
+      IF sy-subrc <> 0.
+        ev_error = |接收知识响应超时({ lv_timeout }s)|.
+      ELSE.
+        lo_http->response->get_status( IMPORTING code   = ev_code
+                                                 reason = lv_reason ).
+        ev_raw_resp = lo_http->response->get_cdata( ).
+      ENDIF.
+    ENDIF.
+    lo_http->close( ).
+
+    GET RUN TIME FIELD lv_t2.
+    ev_elapsed = ( lv_t2 - lv_t1 ) / 1000.
+
+    IF ev_error IS NOT INITIAL.
+      RETURN.
+    ENDIF.
+    IF ev_code <> 200.
+      DATA(lv_sn) = ev_raw_resp.
+      IF strlen( lv_sn ) > 240.
+        lv_sn = lv_sn(240).
+      ENDIF.
+      ev_error = |HTTP { ev_code } { lv_reason }: { lv_sn }|.
+      RETURN.
+    ENDIF.
+
+    TRY.
+        IF is_cfg-model_type = 'OLLAMA'.
+          DATA ls_olr TYPE ty_ol_resp.
+          /ui2/cl_json=>deserialize(
+            EXPORTING json = ev_raw_resp
+                      name_mappings = VALUE #( ( abap = 'MESSAGE' json = 'message' )
+                                               ( abap = 'CONTENT' json = 'content' )
+                                               ( abap = 'ERROR'   json = 'error' ) )
+            CHANGING  data = ls_olr ).
+          ev_content = ls_olr-message-content.
+          IF ev_content IS INITIAL AND ls_olr-error IS NOT INITIAL.
+            ev_error = ls_olr-error.
+          ENDIF.
+        ELSE.
+          DATA ls_oair TYPE ty_oai_resp.
+          /ui2/cl_json=>deserialize(
+            EXPORTING json = ev_raw_resp
+                      name_mappings = VALUE #( ( abap = 'CHOICES' json = 'choices' )
+                                               ( abap = 'MESSAGE' json = 'message' )
+                                               ( abap = 'CONTENT' json = 'content' )
+                                               ( abap = 'ERROR'   json = 'error' ) )
+            CHANGING  data = ls_oair ).
+          READ TABLE ls_oair-choices INTO DATA(ls_c) INDEX 1.
+          IF sy-subrc = 0.
+            ev_content = ls_c-message-content.
+          ENDIF.
+          IF ls_oair-error-message IS NOT INITIAL.
+            ev_error = ls_oair-error-message.
+          ENDIF.
+        ENDIF.
+      CATCH cx_root INTO lx.
+        ev_error = |知识响应 JSON 解析失败: { lx->get_text( ) }|.
+    ENDTRY.
+
+    " 兼容直接返回 { answer, sources } 的检索接口
+    IF ev_error IS INITIAL AND ev_content IS INITIAL.
+      DATA(lo_sh) = NEW zcl_ai_odata_shaper( ).
+      IF lo_sh->parse( ev_raw_resp ) = abap_true.
+        ev_content = lo_sh->text( lo_sh->child( iv_id = lo_sh->root( ) iv_name = 'answer' ) ).
+      ENDIF.
+    ENDIF.
+
+    DATA lv_tk TYPE string.
+    split_think( EXPORTING iv_loose = abap_false IMPORTING ev_think = lv_tk CHANGING cv_content = ev_content ).
+
+  ENDMETHOD.
+
+
+  METHOD parse_kb_sources.
+
+    CLEAR rt.
+    IF iv_raw_json IS INITIAL.
+      RETURN.
+    ENDIF.
+    DATA(lo) = NEW zcl_ai_odata_shaper( ).
+    IF lo->parse( iv_raw_json ) = abap_false.
+      APPEND VALUE #( active = abap_false ) TO rt.
+      RETURN.
+    ENDIF.
+    DATA(lv_root) = lo->root( ).
+    " 共享账号只能接全员集合。检查整个响应，包括未展示的来源和嵌套 message。
+    " 即使只隐藏一个来源，模型的摘要也可能已带出内容，所以拒绝整份响应。
+    DATA lt_nodes TYPE STANDARD TABLE OF i WITH DEFAULT KEY.
+    APPEND lv_root TO lt_nodes.
+    LOOP AT lt_nodes INTO DATA(lv_node).
+      IF lo->kind( lv_node ) = 'O'.
+        DATA(lv_stat) = to_upper( condense( lo->text( lo->child( iv_id = lv_node iv_name = 'status' ) ) ) ).
+        DATA(lv_act) = to_upper( condense( lo->text( lo->child( iv_id = lv_node iv_name = 'active' ) ) ) ).
+        DATA(lv_vis) = to_upper( condense( lo->text( lo->child( iv_id = lv_node iv_name = 'visibility' ) ) ) ).
+        DATA(lv_allowed) = to_upper( condense( lo->text( lo->child( iv_id = lv_node iv_name = 'allowed' ) ) ) ).
+        DATA(lv_access) = to_upper( condense( lo->text( lo->child( iv_id = lv_node iv_name = 'access' ) ) ) ).
+        DATA(lv_restrict) = to_upper( condense( lo->text( lo->child( iv_id = lv_node iv_name = 'restricted' ) ) ) ).
+        DATA(lv_denied) = to_upper( condense( lo->text( lo->child( iv_id = lv_node iv_name = 'denied' ) ) ) ).
+        IF lv_stat = 'DENIED' OR lv_stat = 'INACTIVE' OR lv_stat = 'DEPRECATED' OR lv_stat = 'REVOKED' OR lv_stat = 'RESTRICTED'
+           OR lv_act = 'FALSE' OR lv_act = '0' OR lv_act = 'N' OR lv_allowed = 'FALSE' OR lv_allowed = '0' OR lv_allowed = 'N'
+           OR lv_restrict = 'TRUE' OR lv_restrict = '1' OR lv_restrict = 'X' OR lv_denied = 'TRUE' OR lv_denied = '1' OR lv_denied = 'X'
+           OR ( lv_vis IS NOT INITIAL AND lv_vis <> 'PUBLIC' AND lv_vis <> 'ALL' AND lv_vis <> 'ALL_EMPLOYEES' )
+           OR ( lv_access IS NOT INITIAL AND lv_access <> 'PUBLIC' AND lv_access <> 'ALL' AND lv_access <> 'ALL_EMPLOYEES' AND lv_access <> 'ALLOWED' ).
+          APPEND VALUE #( active = abap_false ) TO rt.
+          RETURN.
+        ENDIF.
+      ENDIF.
+      IF lo->kind( lv_node ) = 'O' OR lo->kind( lv_node ) = 'A'.
+        DATA(lt_children) = lo->kids( lv_node ).
+        APPEND LINES OF lt_children TO lt_nodes.
+      ENDIF.
+    ENDLOOP.
+    DATA(lv_arr) = lo->child( iv_id = lv_root iv_name = 'sources' ).
+    IF lv_arr = 0.
+      lv_arr = lo->child( iv_id = lv_root iv_name = 'documents' ).
+    ENDIF.
+    IF lv_arr = 0.
+      lv_arr = lo->child( iv_id = lv_root iv_name = 'citations' ).
+    ENDIF.
+    IF lv_arr = 0.
+      lv_arr = lo->child( iv_id = lv_root iv_name = 'references' ).
+    ENDIF.
+    IF lv_arr = 0.
+      DATA(lv_ch) = lo->child( iv_id = lv_root iv_name = 'choices' ).
+      DATA(lt_ch) = lo->kids( lv_ch ).
+      READ TABLE lt_ch INTO DATA(lv_c1) INDEX 1.
+      IF sy-subrc = 0.
+        DATA(lv_msg) = lo->child( iv_id = lv_c1 iv_name = 'message' ).
+        lv_arr = lo->child( iv_id = lv_msg iv_name = 'sources' ).
+        IF lv_arr = 0.
+          lv_arr = lo->child( iv_id = lv_msg iv_name = 'citations' ).
+        ENDIF.
+      ENDIF.
+    ENDIF.
+    IF lv_arr = 0 OR lo->kind( lv_arr ) <> 'A'.
+      RETURN.
+    ENDIF.
+
+    DATA(lt_kids) = lo->kids( lv_arr ).
+    DATA(lv_cap) = COND i( WHEN iv_top_k > 0 THEN iv_top_k ELSE 5 ).
+    LOOP AT lt_kids INTO DATA(lv_k).
+      IF lines( rt ) >= lv_cap.
+        EXIT.
+      ENDIF.
+      IF lo->kind( lv_k ) <> 'O'.
+        CONTINUE.
+      ENDIF.
+      DATA ls_s TYPE ty_kb_source.
+      CLEAR ls_s.
+      ls_s-doc_id   = lo->text( lo->child( iv_id = lv_k iv_name = 'docId' ) ).
+      IF ls_s-doc_id IS INITIAL.
+        ls_s-doc_id = lo->text( lo->child( iv_id = lv_k iv_name = 'doc_id' ) ).
+      ENDIF.
+      IF ls_s-doc_id IS INITIAL.
+        ls_s-doc_id = lo->text( lo->child( iv_id = lv_k iv_name = 'id' ) ).
+      ENDIF.
+      ls_s-title    = lo->text( lo->child( iv_id = lv_k iv_name = 'title' ) ).
+      ls_s-kind     = to_upper( lo->text( lo->child( iv_id = lv_k iv_name = 'kind' ) ) ).
+      IF ls_s-kind IS INITIAL.
+        ls_s-kind = to_upper( lo->text( lo->child( iv_id = lv_k iv_name = 'type' ) ) ).
+      ENDIF.
+      IF ls_s-kind <> 'POLICY' AND ls_s-kind <> 'CASE'.
+        ls_s-kind = 'DOC'.
+      ENDIF.
+      ls_s-revision = lo->text( lo->child( iv_id = lv_k iv_name = 'revision' ) ).
+      IF ls_s-revision IS INITIAL.
+        ls_s-revision = lo->text( lo->child( iv_id = lv_k iv_name = 'version' ) ).
+      ENDIF.
+      ls_s-scope    = lo->text( lo->child( iv_id = lv_k iv_name = 'scope' ) ).
+      ls_s-url      = lo->text( lo->child( iv_id = lv_k iv_name = 'url' ) ).
+      ls_s-excerpt  = lo->text( lo->child( iv_id = lv_k iv_name = 'excerpt' ) ).
+      IF ls_s-excerpt IS INITIAL.
+        ls_s-excerpt = lo->text( lo->child( iv_id = lv_k iv_name = 'snippet' ) ).
+      ENDIF.
+      IF ls_s-excerpt IS INITIAL.
+        ls_s-excerpt = lo->text( lo->child( iv_id = lv_k iv_name = 'content' ) ).
+      ENDIF.
+      IF strlen( ls_s-excerpt ) > 400.
+        ls_s-excerpt = ls_s-excerpt(400).
+      ENDIF.
+      ls_s-active = abap_true.
+      IF ls_s-title IS NOT INITIAL OR ls_s-doc_id IS NOT INITIAL OR ls_s-excerpt IS NOT INITIAL.
+        APPEND ls_s TO rt.
+      ENDIF.
+    ENDLOOP.
 
   ENDMETHOD.
 

@@ -1054,7 +1054,7 @@ sap.ui.define([
                 // 20261015：参数一行一个；20261024：单选组 → 必填 → 开关 → 选填（多时折叠）
                 if (oAsk.kind === "params" && (oAsk.params || []).length) {
                         oAsk.values = oAsk.values || {};
-                        var oLay = layoutParams(oAsk.params.slice(0, 40));
+                        var oLay = layoutParams(oAsk.params);
                         var oFields = new VBox().addStyleClass("askFields");
                         oLay.enums.concat(oLay.shown).forEach(function (p) {
                                 var r = buildParam(p, oAsk.values, !!oAsk.error, oAsk);

@@ -235,15 +235,19 @@ sap.ui.define([], function () {
 			if (sThinkMode && /^(DS|QW|OL)[01]$/.test(sThinkMode) && typeof o.thinkOn === "boolean") {
 				sThinkMode = sThinkMode.slice(0, 2) + (o.thinkOn ? "1" : "0");
 			}
+			var sEndpoint = String(oPref.endpointUrl || oCfg.endpointUrl || oSrv.endpointUrl || oMeta.EndpointUrl || "").trim();
+			var sApproved = String(oSrv.endpointUrl || oMeta.EndpointUrl || "").trim();
+			var bCustom = !!sEndpoint && sEndpoint !== sApproved;
 			var nTemp = Number(oSrv.temperature != null ? oSrv.temperature : oMeta.Temperature);
 			var nMax = parseInt(oSrv.maxTokens || oMeta.MaxTokens || "4096", 10);
 			return {
 				enabled: !!oPref.enabled,
-				endpointUrl: String(oPref.endpointUrl || oCfg.endpointUrl || oSrv.endpointUrl || oMeta.EndpointUrl || "").trim(),
+				endpointUrl: sEndpoint,
+				isCustomEndpoint: bCustom,
 				apiModel: String(oPref.apiModel || oCfg.apiModel || oSrv.apiModel || oMeta.ApiModel || oMeta.ModelId || "").trim(),
 				modelType: String(oSrv.modelType || oMeta.ModelType || "OPENAI").toUpperCase(),
 				authType: String(oPref.authType || oCfg.authType || oSrv.authType || oMeta.AuthType || "NONE").toUpperCase(),
-				apiKey: String(oPref.apiKey || oCfg.apiKey || oSrv.apiKey || ""),
+				apiKey: String(oPref.apiKey || (sEndpoint === oCfg.endpointUrl && oCfg.apiKey) || (!bCustom && oSrv.apiKey) || ""),
 				temperature: Number.isFinite(nTemp) && nTemp >= 0 ? nTemp : 0.3,
 				maxTokens: Number.isFinite(nMax) && nMax > 0 ? nMax : 4096,
 				thinkMode: sThinkMode

@@ -292,6 +292,16 @@ async function rejects(name, promise, re) {
   check('无关问题 → 场景说明（列出分类）', t.kind === 'ANSWER' && /当前是「Fiori 报表」场景/.test(t.answer) && /销量分析/.test(t.answer));
   t = turn('出货');
   const AskCard = load('zai/chat/utils/AskCard');
+  const longParams = Array.from({ length: 56 }, (_, i) => ({ param_id: 'P' + i, required: i === 55 }));
+  const longLayout = AskCard.layoutParams(longParams);
+  check('长参数卡的第 56 项必填参数仍可填写，剩余参数可展开',
+    longLayout.shown[0].param_id === 'P55' && longLayout.shown.length + longLayout.more.length === 56 &&
+    !/oAsk\.params\.slice\(/.test(AskCard.render.toString()));
+  const forward = { send: p => p, sendTask: p => p };
+  check('任务和对话都转发本轮不查，长问题引用只包装一次',
+    ['CHAT', 'AGENT'].every(mode => svc.sendByMode.call(forward, { mode, kbMode: 'OFF' }).kbMode === 'OFF') &&
+    svc._wireQuestion('@@ZAI_TEXT@@abc', 'OFF') === '@@ZAI_KB_OFF@@@@ZAI_TEXT@@abc' &&
+    svc._wireQuestion('原问题', 'AUTO') === '原问题');
   const det = AskCard.detectChoices(t.answer);
   check('一句话命中多张 → 编号选项，前端识别成选择卡，点选发出「选择报表：…」',
     t.kind === 'ANSWER' && det && det.options.length === 2 && det.options[0].send === '选择报表：shipment報表', t.answer);

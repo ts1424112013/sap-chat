@@ -28,6 +28,7 @@ sap.ui.define([
 		resolve_report: "找报表", get_report_parameters: "报表参数", get_report_result: "报表结果",
 		read_program_source: "读源码", call_function: "调用函数", query_result: "查询结果",
 		resolve_material: "物料", get_stock_snapshot: "库存", get_daily_movement: "出入库", get_batch_stock: "批次库存",
+		search_sap_knowledge: "查公司知识", combine_report_results: "联合对账",
 		// 20261107 M2：报表 / 结果 / 存到文件夹
 		list_results: "我的结果", read_result: "读结果", lookup_by_result: "关联查表",
 		open_report: "报表参数卡", prefill_report: "预填参数卡", save_result_to_folder: "存到文件夹",
@@ -292,7 +293,7 @@ sap.ui.define([
 					images: Array.isArray(o.images) && o.images.length ? o.images : undefined,
 					history: o.history || [],
 					context: { sessionId: o.sessionId, scene: o.scene, modelId: o.modelId, think: !!o.think, skillId: o.skillId || "",
-						focusArtifactId: o.focusArtifactId || "" },
+						focusArtifactId: o.focusArtifactId || "", kbMode: o.kbMode || "" },
 					directLlm: o.directLlm && o.directLlm.enabled ? o.directLlm : undefined,
 					stream: !!(o.directLlm && o.directLlm.enabled),
 					folderBackend: oFB || undefined,
@@ -335,6 +336,7 @@ sap.ui.define([
 					var res = that._result(r, sAnswer, aSteps, iTools, t0, "OK", "", o.modelId);
 					res.title = r.title || "";
 					res.streamed = !!r.streamed;
+					res.kbEvidence = r.kbEvidence || null;
 					// 报表参数卡：和原 Agent 同形的任务字段，控制器照常挂内联参数卡（_updateTaskState / _attachAskCard）
 					// 回答区只接引擎选定的结果表。其余数据预览由过程事件挂到工具步骤。
 					if (r.datasets && r.datasets.length) {

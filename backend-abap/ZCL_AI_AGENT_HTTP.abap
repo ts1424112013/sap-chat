@@ -67,6 +67,7 @@ CLASS zcl_ai_agent_http DEFINITION
              focus_artifact_id TYPE string,   " V1.2: 前端聚焦的结果(Fiori「交给模型分析」)
              builtin_version   TYPE string,   " V1.8: 浏览器手里那份内置技能的版本号
              chat_context      TYPE abap_bool,
+             kb_mode           TYPE string,   " V1.10: 本轮公司知识模式 AUTO / OFF
            END OF ty_start_req.
     TYPES: BEGIN OF ty_tool_req,
              run_id     TYPE string,
@@ -119,6 +120,15 @@ CLASS zcl_ai_agent_http DEFINITION
              question   TYPE string,
              think      TYPE string,
            END OF ty_chat_send_req.
+    TYPES: BEGIN OF ty_kb_ask_req,
+             session_mode TYPE string,
+             scene        TYPE string,
+             session_id TYPE string,
+             request_id TYPE string,
+             query      TYPE string,
+             module     TYPE string,
+             error_code TYPE string,
+           END OF ty_kb_ask_req.
 
     " 写 JSON 响应
     CLASS-METHODS reply
@@ -196,6 +206,7 @@ CLASS zcl_ai_agent_http IMPLEMENTATION.
                         iv_focus_artifact_id = ls_start-focus_artifact_id
                         iv_builtin_ver = ls_start-builtin_version
                         iv_chat_context = ls_start-chat_context
+                        iv_kb_mode    = ls_start-kb_mode
               IMPORTING es_start      = ls_out
                         ev_error      = lv_err
                         ev_http       = lv_http ).
@@ -220,6 +231,7 @@ CLASS zcl_ai_agent_http IMPLEMENTATION.
                              COND string( WHEN ls_out-chat_context IS NOT INITIAL THEN |"chatContext":{ ls_out-chat_context },| ) &&
                              COND string( WHEN ls_out-last_result_filter IS NOT INITIAL THEN |"lastResultFilter":{ ls_out-last_result_filter },| ) &&
                              COND string( WHEN ls_out-direct_llm IS NOT INITIAL THEN |"directLlm":{ ls_out-direct_llm },| ) &&
+                             COND string( WHEN ls_out-kb_json IS NOT INITIAL THEN |"kb":{ ls_out-kb_json },| ) &&
                              |"limits":\{"maxModelCalls":{ ls_out-max_model },"maxToolCalls":{ ls_out-max_tool },| &&
                              |"modelTimeoutMs":{ ls_out-model_timeout_ms },| &&
                              |"contextTokens":{ ls_out-ctx_tokens },| &&
@@ -462,6 +474,60 @@ CLASS zcl_ai_agent_http IMPLEMENTATION.
             ELSE.
               COMMIT WORK.
               reply( io_server = server iv_code = 200 iv_json = lv_cjs ).
+            ENDIF.
+
+          " ---------------- 公司知识服务能力与开关状态 ----------------
+          WHEN '/knowledge/config'.
+            IF zcl_ai_kb_service=>user_allowed( ) = abap_false.
+              fail( io_server = server iv_code = 403 iv_msg = '你还没有被赋予此功能的使用权限，请联系管理员' ).
+            ELSE.
+              reply( io_server = server iv_code = 200 iv_json = zcl_ai_kb_service=>capabilities_json( ) ).
+            ENDIF.
+
+          " ---------------- 显式「只查公司知识」(SAP 直接落库与幂等去重) ----------------
+          WHEN '/knowledge/ask'.
+            DATA: ls_kreq TYPE ty_kb_ask_req,
+                  lv_kjs  TYPE string.
+            parse( EXPORTING iv_json = lv_body CHANGING cs_data = ls_kreq ).
+            IF ls_kreq-error_code IS INITIAL AND lv_body CS '"error_code"'.
+              DATA(lo_ksh) = NEW zcl_ai_odata_shaper( ).
+              IF lo_ksh->parse( lv_body ) = abap_true.
+                ls_kreq-error_code = lo_ksh->text( lo_ksh->child( iv_id = lo_ksh->root( ) iv_name = 'error_code' ) ).
+              ENDIF.
+            ENDIF.
+            zcl_ai_kb_service=>ask_and_save(
+              EXPORTING iv_session_id = ls_kreq-session_id
+                        iv_request_id = ls_kreq-request_id
+                        iv_session_mode = ls_kreq-session_mode
+                        iv_scene      = ls_kreq-scene
+                        iv_query      = ls_kreq-query
+                        iv_module     = ls_kreq-module
+                        iv_error_code = ls_kreq-error_code
+              IMPORTING ev_json       = lv_kjs
+                        ev_error      = lv_err
+                        ev_http       = lv_http ).
+            IF lv_err IS NOT INITIAL.
+              ROLLBACK WORK.
+              fail( io_server = server iv_code = lv_http iv_msg = lv_err ).
+            ELSE.
+              COMMIT WORK.
+              reply( io_server = server iv_code = 200 iv_json = lv_kjs ).
+            ENDIF.
+
+          " ---------------- 公司知识使用反馈(仅脱敏元数据) ----------------
+          WHEN '/knowledge/feedback'.
+            DATA lv_fbjs TYPE string.
+            zcl_ai_kb_service=>record_feedback(
+              EXPORTING iv_body  = lv_body
+              IMPORTING ev_json  = lv_fbjs
+                        ev_error = lv_err
+                        ev_http  = lv_http ).
+            IF lv_err IS NOT INITIAL.
+              ROLLBACK WORK.
+              fail( io_server = server iv_code = lv_http iv_msg = lv_err ).
+            ELSE.
+              COMMIT WORK.
+              reply( io_server = server iv_code = 200 iv_json = lv_fbjs ).
             ENDIF.
 
           WHEN OTHERS.

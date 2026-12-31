@@ -43,6 +43,12 @@ function sapQuery() {
 
 function gatewayErrorText(status, text) {
   if (status === 504) return "模型或网关响应超时（HTTP 504），当前查询数据量可能较大，请缩小范围或关闭「深度思考」后重试";
+  if (status === 403) {
+    if (/\b(?:ip|whitelist|allowlist)\b|白名单|来源被拒|来源.*限制/i.test(text || "")) {
+      return "模型网关返回 HTTP 403（请求来源 IP 受限），请切回已批准的 SAP 转发路径或联系管理员核对白名单";
+    }
+    return "模型网关或接口返回 HTTP 403（访问被拒），请按实际接口配置和权限核查";
+  }
   if (status === 502 || status === 503) return `网关或模型服务暂不可用（HTTP ${status}），请稍后重试`;
   if (/^\s*<(?:!doctype|html)/i.test(text || "")) return `SAP 或代理返回了网页错误（HTTP ${status}），请稍后重试或联系管理员核对网关日志`;
   return `SAP 返回 ${status}`;
@@ -138,6 +144,10 @@ export function createSapClient({ base = "/sap/bc/zai_agent", origin, timeoutMs 
     exportResult: (p, o) => post("/results/export", p, { ...o, runId: p.runId }),
     /** 会话里新引擎各轮的精简过程记录（刷新 / 重开会话时画回来）→ { runs: [{ msgSeq, steps }] } */
     getSteps: (p, o) => post("/run/steps", p, o),
+    /** 公司知识服务能力、显式问答与匿名反馈 */
+    kbConfig: (o) => post("/knowledge/config", {}, o),
+    kbAsk: (p, o) => post("/knowledge/ask", p, { ...o, okFalseThrows: false }),
+    kbFeedback: (p, o) => post("/knowledge/feedback", p, o),
     modelFetch
   };
 }

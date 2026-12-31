@@ -207,6 +207,11 @@
                                                                                         pressed="{chat>/direct/on}"
                                                                                         tooltip="前端直接请求模型并走 SSE 流式输出（关闭则走 SAP 后端转发）；可在「设置 → 连接」配置地址与密钥"
                                                                                         enabled="{= !${chat>/busy} }" press=".onToggleDirectLlm" class="thinkPill directPill"/>
+                                                                                <!-- 20261231：公司知识三态选择（自动 / 只查知识 / 本轮不查），仅启用且有权时显示 -->
+                                                                                <Button id="kbBtnHero" icon="sap-icon://course-book" text="{chat>/kb/label}" type="Transparent"
+                                                                                        visible="{chat>/kb/visible}"
+                                                                                        tooltip="公司知识模式：自动 / 只查知识 / 本轮不查（手动选择仅影响本轮，发送后恢复默认）"
+                                                                                        enabled="{= !${chat>/busy} }" press=".onOpenKbMenu" class="thinkPill kbPill"/>
                                                                                 <!-- 20261012：inputActions 恒靠右 -->
                                                                                 <HBox alignItems="Center" class="inputActions">
                                                                                         <Button id="sendBtnHero" icon="sap-icon://paper-plane" press=".onSend" type="Emphasized" tooltip="{i18n>send}" class="sendBtn"/>
@@ -316,6 +321,11 @@
                                                                                         pressed="{chat>/direct/on}"
                                                                                         tooltip="前端直接请求模型并走 SSE 流式输出（关闭则走 SAP 后端转发）；可在「设置 → 连接」配置地址与密钥"
                                                                                         enabled="{= !${chat>/busy} }" press=".onToggleDirectLlm" class="thinkPill directPill"/>
+                                                                                <!-- 20261231：公司知识三态选择（自动 / 只查知识 / 本轮不查），仅启用且有权时显示 -->
+                                                                                <Button id="kbBtnDock" icon="sap-icon://course-book" text="{chat>/kb/label}" type="Transparent"
+                                                                                        visible="{chat>/kb/visible}"
+                                                                                        tooltip="公司知识模式：自动 / 只查知识 / 本轮不查（手动选择仅影响本轮，发送后恢复默认）"
+                                                                                        enabled="{= !${chat>/busy} }" press=".onOpenKbMenu" class="thinkPill kbPill"/>
                                                                                 <!-- 20261012：inputActions 恒靠右 -->
                                                                                 <HBox alignItems="Center" class="inputActions">
                                                                                         <Button id="sendBtn" icon="sap-icon://paper-plane" press=".onSend" type="Emphasized" tooltip="{i18n>send}" class="sendBtn"/>

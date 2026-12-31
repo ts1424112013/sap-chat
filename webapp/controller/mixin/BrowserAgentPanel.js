@@ -358,6 +358,7 @@ sap.ui.define([
 				modelId: p.modelId,
 				skillId: p.skillId,
 				focusArtifactId: p.focusedArtifactId || "",
+				kbMode: p.kbMode || "",
 				think: p.think === "X",
 				signal: oAbort.signal,
 				authHeader: function () { return ChatService._basicHeader ? ChatService._basicHeader() : ""; },

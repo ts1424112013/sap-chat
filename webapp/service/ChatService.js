@@ -365,6 +365,11 @@ sap.ui.define([
                         return this._sendRaw(oPayload).then(Service._withThink);
                 },
 
+                // 网关沿用原函数签名。只加可收紧权限的单轮标记，长文本引用仍是原值。
+                _wireQuestion: function (sQuestion, sMode) {
+                        return sMode === "OFF" ? "@@ZAI_KB_OFF@@" + sQuestion : sQuestion;
+                },
+
                 _sendRaw: function (oPayload) {
                         if (this._sConfig.mode === "mock") {
                                 return this._mockSend(oPayload);
@@ -375,7 +380,7 @@ sap.ui.define([
                         return this._prepareQuestion(oPayload.question).then(function (sQuestion) {
                           var mParams = {
                                 SessionId: oPayload.sessionId,
-                                Question: sQuestion,
+                                Question: Service._wireQuestion(sQuestion, oPayload.kbMode),
                                 ModelId: oPayload.modelId || "",
                                 ProgramName: oPayload.programName || ""
                           };
@@ -441,7 +446,7 @@ sap.ui.define([
                                         method: "POST",
                                         urlParameters: {
                                                 SessionId: oPayload.sessionId,
-                                                Question: sQuestion,
+                                                Question: Service._wireQuestion(sQuestion, oPayload.kbMode),
                                                 ModelId: oPayload.modelId || ""
                                         },
                                         success: function (oData) {
@@ -550,7 +555,7 @@ sap.ui.define([
                                 return Promise.reject(new Error("后端不支持技能，请取消技能后重试"));
                         }
                         return this._prepareQuestion(oPayload.question).then(function (sQuestion) {
-                          mParams.Question = sQuestion;
+                          mParams.Question = Service._wireQuestion(sQuestion, oPayload.kbMode);
                           return new Promise(function (fnResolve, fnReject) {
                                 oModel.callFunction("/AnalyzeTask", {
                                         method: "POST",
@@ -1345,6 +1350,7 @@ sap.ui.define([
                                 return this.sendTask({
                                         sessionId: o.sessionId,
                                         question: o.question,
+                                        kbMode: o.kbMode || "",
                                         modelId: o.modelId,
                                         taskId: o.taskId || "",
                                         clientRequestId: o.clientRequestId || "",
@@ -1359,6 +1365,7 @@ sap.ui.define([
                         return this.send({
                                 sessionId: o.sessionId,
                                 question: o.question,
+                                kbMode: o.kbMode || "",
                                 modelId: o.modelId,
                                 programName: "",   // V4 起 prompt 保持纯用户输入
                                 think: o.think || ""

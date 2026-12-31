@@ -135,7 +135,8 @@ sap.ui.define([
                 });
                 s += "</tr></thead><tbody>";
                 (aRows || []).forEach(function (r, iRow) {
-                        s += "<tr>";
+                        var bTrace = !!o.traceable;
+                        s += "<tr" + (bTrace ? ' class="dgTraceRow" data-ridx="' + ((o.rowNo ? o.rowNo - 1 : 0) + iRow) + '" title="点击查看行级来源追溯与计算口径"' : "") + ">";
                         if (bNo) {
                                 s += '<td class="dgNo">' + (o.rowNo + iRow) + "</td>";
                         }
@@ -150,6 +151,53 @@ sap.ui.define([
                 return s + "</tbody></table></div>";
         }
 
+        function hasTraceMeta(oDs) {
+                if (!oDs) { return false; }
+                if (oDs.reconcile || Array.isArray(oDs.rowTraces)) { return true; }
+                return (oDs.columns || []).some(function (c) { return c && (c.name === "_RECON_STATUS" || c.label === "对账状态"); });
+        }
+
+        /** 构造单行对账追溯详情 HTML（来源报表、结果号、匹配条件、参与行数、计算式与异常计数） */
+        function rowTraceHtml(oDs, aRow, iOrigIdx) {
+                var oRec = (oDs && oDs.reconcile) || {};
+                var aCols = (oDs && oDs.columns) || [];
+                var oTrace = Array.isArray(oDs && oDs.rowTraces) && iOrigIdx >= 0 ? oDs.rowTraces[iOrigIdx] : null;
+                var aKv = [];
+                aCols.forEach(function (c, i) {
+                        var sVal = aRow && aRow[i] !== undefined && aRow[i] !== null && aRow[i] !== "" ? String(aRow[i]) : "（空 / 未提供）";
+                        aKv.push('<div class="dgTraceKv"><span class="dgTraceK">' + esc(c.label || c.name) + '</span><span class="dgTraceV">' + esc(sVal) + "</span></div>");
+                });
+                var aSrcs = Array.isArray(oRec.sources) ? oRec.sources : [];
+                var sSrcHtml = aSrcs.length
+                        ? aSrcs.map(function (s, i) {
+                                return '<div class="dgTraceSrc">' + (i + 1) + ". " + esc(s.name || "") +
+                                        (s.artifactId ? " <code>" + esc(s.artifactId) + "</code>" : "") +
+                                        (s.rows != null ? "（" + esc(String(s.rows)) + " 行" + (s.truncated ? "，已截断" : "，完整") + "）" : "") + "</div>";
+                        }).join("")
+                        : '<div class="dgTraceSrc">当前对账结果（见消息来源卡）</div>';
+                var oCnt = oRec.counters || {};
+                var sCntHtml = oCnt.total != null
+                        ? '<div class="dgTraceCounters">总计 ' + esc(String(oCnt.total)) + " 组 · 缺口 " + esc(String(oCnt.shortage || 0)) +
+                                " · 富余 " + esc(String(oCnt.surplus || 0)) + " · 待核实 " + esc(String(oCnt.pending || 0)) +
+                                " · 仅库存侧 " + esc(String(oCnt.stockOnly || 0)) +
+                                (oCnt.duplicateFanout ? " · 非可加参考列 " + esc(String(oCnt.duplicateFanout)) : "") +
+                                (oCnt.unitConflicts ? " · 单位冲突 " + esc(String(oCnt.unitConflicts)) : "") +
+                                (oCnt.truncatedSources ? " · 截断来源 " + esc(String(oCnt.truncatedSources)) : "") + "</div>"
+                        : "";
+                var sRowCnt = oTrace && oTrace.counts
+                        ? '<div class="dgTraceSub">参与本行汇总行数：需求侧 ' + esc(String(oTrace.counts.demandRows || 0)) +
+                                " 行 · 库存侧 " + esc(String(oTrace.counts.availRows || 0)) + " 行" +
+                                (oTrace.counts.transitRows ? " · 在途侧 " + esc(String(oTrace.counts.transitRows)) + " 行" : "") + "</div>"
+                        : "";
+                var sFormula = oRec.formula || (oTrace && oTrace.formula) || "差额 = 需求量 - 可用库存 - 有效在途；缺口 = max(差额, 0)";
+                return '<div class="dgTracePanel">' +
+                        '<div class="dgTraceHead"><strong>行级对账追溯</strong><button type="button" class="dgClose" data-act="close-trace" title="收起">✕</button></div>' +
+                        '<div class="dgTraceSec"><div class="dgTraceLbl">计算口径</div><div class="dgTraceSub">' + esc(sFormula) + "</div>" + sRowCnt + sCntHtml + "</div>" +
+                        '<div class="dgTraceSec"><div class="dgTraceLbl">来源报表与结果编号</div>' + sSrcHtml + "</div>" +
+                        '<div class="dgTraceSec"><div class="dgTraceLbl">本行匹配维度与结果</div><div class="dgTraceGrid">' + aKv.join("") + "</div></div>" +
+                        "</div>";
+        }
+
         /**
           * 查看器里会变的部分：表格 + 页脚（分页）。状态 st = { ds, query, sortCol, sortDir, page }
           * @param {object} st 状态
@@ -162,8 +210,9 @@ sap.ui.define([
                 var aHit = sortRows(filterRows(oDs.rows, st.query), st.sortCol, st.sortDir);
                 var pg = pageOf(aHit, st.page, st.pageSize);
                 st.page = pg.page;
+                var bTrace = hasTraceMeta(oDs);
                 var sTable = aHit.length
-                        ? tableHtml(aCols, pg.rows, { rowNo: pg.from, sortable: true, sortCol: st.sortCol, sortDir: st.sortDir, sortTip: t.sortTip, cls: "dgFull" })
+                        ? tableHtml(aCols, pg.rows, { rowNo: pg.from, sortable: true, traceable: bTrace, sortCol: st.sortCol, sortDir: st.sortDir, sortTip: t.sortTip, cls: "dgFull" })
                         : '<div class="dgEmpty">' + esc(t.noMatch) + "</div>";
                 var sRange = aHit.length ? fmt(t.range, [pg.from, pg.to, aHit.length]) : "";
                 var sFoot = '<span class="dgRange">' + esc(sRange) + "</span>" +
@@ -238,6 +287,7 @@ sap.ui.define([
                         '<button type="button" class="dgClose" data-act="close" title="' + esc(t.close) + '" aria-label="' + esc(t.close) + '">✕</button>' +
                         "</div>" +
                         '<div class="dgBody"></div>' +
+                        '<div class="dgTraceHost"></div>' +
                         '<div class="dgFoot"></div>' +
                         "</div>";
 
@@ -289,12 +339,26 @@ sap.ui.define([
                                         fnPaint();
                                         return;
                                 }
+                                var oTr = ev.target.closest("tr.dgTraceRow[data-ridx]");
+                                if (oTr && !ev.target.closest("button")) {
+                                        var iHitIdx = parseInt(oTr.getAttribute("data-ridx"), 10);
+                                        var aRow = st.hits && st.hits[iHitIdx];
+                                        var oHost = oRoot.querySelector(".dgTraceHost");
+                                        if (aRow && oHost) {
+                                                var iOrig = (oDs.rows || []).indexOf(aRow);
+                                                oHost.innerHTML = rowTraceHtml(oDs, aRow, iOrig);
+                                        }
+                                        return;
+                                }
                                 var oBtn = ev.target.closest("button[data-act]");
                                 if (!oBtn || oBtn.disabled) {
                                         return;
                                 }
                                 var sAct = oBtn.getAttribute("data-act");
-                                if (sAct === "close") {
+                                if (sAct === "close-trace") {
+                                        var oHost2 = oRoot.querySelector(".dgTraceHost");
+                                        if (oHost2) { oHost2.innerHTML = ""; }
+                                } else if (sAct === "close") {
                                         oDlg.close();
                                 } else if (Object.prototype.hasOwnProperty.call(mActions, sAct) && mActions[sAct]) {
                                         // 点导出时立即读取最新输入，避免防抖未结束就导出旧数据。
@@ -323,6 +387,8 @@ sap.ui.define([
                 sortRows: sortRows,
                 pageOf: pageOf,
                 tableHtml: tableHtml,
+                hasTraceMeta: hasTraceMeta,
+                rowTraceHtml: rowTraceHtml,
                 viewerBodyHtml: viewerBodyHtml,
                 open: open
         };

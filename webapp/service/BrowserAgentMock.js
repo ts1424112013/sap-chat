@@ -91,6 +91,17 @@ sap.ui.define([], function () {
 		return null;
 	}
 
+	/** 混合诊断（演示 V1.0 §1.1）：同时查公司知识与 SAP 库存快照 */
+	function scriptKbHybrid(iStep, aMsgs, sQ) {
+		if (iStep === 0) {
+			return [
+				call("get_stock_snapshot", { plant: "P100", material: "M-01", lgort: "L001" }),
+				call("search_sap_knowledge", { query: sQ, module: "MM", error_code: "ZDEMO-017" })
+			];
+		}
+		return null;
+	}
+
 	/** 报表：直接开参数卡 */
 	function scriptReport(iStep, aMsgs, sQ, sTcode) {
 		return iStep === 0 ? [call("open_report", { tcode: sTcode })] : null;
@@ -116,6 +127,12 @@ sap.ui.define([], function () {
 		var aTool = aMsgs.filter(function (m) { return m.role === "tool"; }).map(textOf);
 		var aRefs = aTool.map(function (s) { return /\n\n可展示的结果表编号：(D\d+)/.exec(s); }).filter(Boolean);
 		var sResult = aRefs.length ? "\n[[结果表:" + aRefs[aRefs.length - 1][1] + "]]" : "";
+		if (sKind === "KB_HYBRID") {
+			return "**SAP 已核实**：P100 工厂 L001 库位物料 M-01 当前有非限制库存 **20 件**、质检库存 **100 件**（其他库位未包含在内）。\n\n" +
+				"**公司资料**：内部案例 [K1] 提到，账面总数充足但领料失败时，应优先核对库存状态（非限制与质检分开看）和领料要求。\n\n" +
+				"**尚未核实**：现有证据不足以认定仅由质检库存导致失败，还需核对本次领料需求量、批次、预留及具体报错原文。\n\n" +
+				"**下一步**：请补充这次领料数量与报错原文，我可继续核对批次库存，无需重复输入工厂、料号和库位。";
+		}
 		if (sKind === "ADT") {
 			return "**ZCL_AI_AGENT_SERVICE**（包 ZIDPPP）是任务模式的编排类（演示数据）。\n\n" +
 				"- 新引擎相关的方法：`BROWSER_START`（第 3690 行）、`BROWSER_TOOL`（第 4287 行）、`BROWSER_FINISH`（第 4698 行）；原引擎入口是 `ANALYZE_AGENT`（第 412 行）。\n" +
@@ -405,6 +422,18 @@ sap.ui.define([], function () {
 					}
 					if (oT && oT.kind !== "ANALYZE") {
 						var bCard = oT.kind === "CARD" && oT.pending;
+						if (String((p && p.kbMode) || "").toUpperCase() !== "OFF") {
+							aTools.push({
+								name: "search_sap_knowledge",
+								description: "查询公司内部 SAP 知识库与历史异常案例（只读）",
+								parameters: { type: "object", properties: { query: { type: "string" }, module: { type: "string" }, error_code: { type: "string" } }, required: ["query"] }
+							});
+						}
+						aTools.push({
+							name: "get_stock_snapshot",
+							description: "查询指定工厂/库位/料号的当前库存快照",
+							parameters: { type: "object", properties: { plant: { type: "string" }, material: { type: "string" }, lgort: { type: "string" } }, required: ["plant", "material"] }
+						});
 						return wait(200).then(function () {
 							return {
 								runId: "MOCK" + Date.now().toString(36), model: "演示模型", tools: [], skills: [], "export": false,
@@ -437,6 +466,9 @@ sap.ui.define([], function () {
 						var bDataScene = scene === "DATA" || scene === "AUTO";
 						if (sKind === "FIORI_ANALYZE" || sKind === "COMBO_ANALYZE") {
 							// 已定
+						} else if (String((p && p.kbMode) || "").toUpperCase() !== "OFF" &&
+							/为什么.*领不了|领料.*失败|退料.*流程|以前有没有遇到|ZDEMO-017|K-017/.test(sQuestion)) {
+							sKind = "KB_HYBRID";
 						} else if (bRptScene && /执行|跑一下|跑个|开.*报表|报表参数/.test(sQuestion)) {
 							sKind = "REPORT";
 							sTcode = tcodeOf(sQuestion, aDefs);
@@ -485,6 +517,18 @@ sap.ui.define([], function () {
 								parameters: { type: "object", properties: { tcode: { type: "string" } }, required: ["tcode"] }
 							});
 						}
+						if (String((p && p.kbMode) || "").toUpperCase() !== "OFF") {
+							aTools.push({
+								name: "search_sap_knowledge",
+								description: "查询公司内部 SAP 知识库与历史异常案例（只读）",
+								parameters: { type: "object", properties: { query: { type: "string" }, module: { type: "string" }, error_code: { type: "string" } }, required: ["query"] }
+							});
+						}
+						aTools.push({
+							name: "get_stock_snapshot",
+							description: "查询指定工厂/库位/料号的当前库存快照",
+							parameters: { type: "object", properties: { plant: { type: "string" }, material: { type: "string" }, lgort: { type: "string" } }, required: ["plant", "material"] }
+						});
 						return wait(200).then(function () {
 							return {
 								runId: "MOCK" + Date.now().toString(36),
@@ -504,6 +548,33 @@ sap.ui.define([], function () {
 					return wait(400).then(function () {
 						var a = p.args || {};
 						switch (p.tool) {
+						case "get_stock_snapshot":
+							return {
+								ok: true,
+								content: JSON.stringify({
+									plant: a.plant || "P100", lgort: a.lgort || "L001",
+									scope: a.lgort ? "LOCATION" : "PLANT", coverage: a.lgort ? "SINGLE_LOCATION" : "ALL_LOCATIONS",
+									queriedAt: "2026-12-31 10:00:00", recordStatus: "FOUND",
+									material: a.material || "M-01", unit: "EA", locationRows: 1,
+									totals: { labst: 20, insme: 100, speme: 0 },
+									locations: [{ lgort: a.lgort || "L001", labst: 20, insme: 100, speme: 0 }],
+									note: "库存为查询时点快照，仅覆盖库位 " + (a.lgort || "L001") + "（不含其他库位）"
+								})
+							};
+						case "search_sap_knowledge":
+							return {
+								ok: true,
+								content: JSON.stringify({
+									ok: true, status: "SOURCED", traceId: "KB-DEMO-017",
+									answer: "案例 K-017 提到应先核对非限制与质检库存状态，再核实领料需求量、批次与预留。",
+									sources: [{
+										ref: "K1", docId: "K-017", title: "领料异常排查示例（ZDEMO-017）",
+										kind: "CASE", revision: "3", scope: "MM / 领料 / P100", url: "",
+										excerpt: "核对库位、库存状态和需求数量；历史案例不直接认定本次原因。"
+									}],
+									needsSapVerify: false, elapsedMs: 240
+								})
+							};
 						case "search_tables":
 							return { ok: true, content: JSON.stringify({ rows: [{ TABNAME: "AFKO", DDTEXT: "订单表头" }, { TABNAME: "AFPO", DDTEXT: "订单项目" }], total: 2 }) };
 						case "list_results":
@@ -619,6 +690,8 @@ sap.ui.define([], function () {
 								calls = null;   // 结果上下文已在系统说明里（演示：直接给统计解读）
 							} else if (mSkill && iStep === 0) {
 								calls = [call("read_file", { file_path: mSkill[1] })];
+							} else if (sKind === "KB_HYBRID") {
+								calls = scriptKbHybrid(iStep - iOff, aMsgs, sQuestion);
 							} else if (sKind === "PLAN") {
 								calls = scriptPlan(iStep - iOff);
 							} else if (sKind === "FUNC") {

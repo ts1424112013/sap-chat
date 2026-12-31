@@ -1751,5 +1751,102 @@ console.log('\n[21] 报表接力：REPORT_RELAY V1.0 / ROUTER V1.0.9 / REGISTRY 
     ![gd2, inv, tr, ht2, ag3].some(c => /\bFINAL\(/.test(c)));
 }
 
+// ---------- 20261231 双模型知识协作 + 库存库位核权/六态/N+1 + 联合对账 ----------
+{
+  console.log('\n[20261231] 双模型知识服务、角色隔离、库存增强与联合对账');
+  const kbRaw = read('ZCL_AI_KB_SERVICE.abap'), kb = codeOnly(kbRaw);
+  const llmRaw = read('ZCL_AI_LLM_CLIENT.abap'), llm = codeOnly(llmRaw);
+  const csRaw = read('ZCL_AI_CHAT_SERVICE.abap'), cs = codeOnly(csRaw);
+  const agRaw4 = read('ZCL_AI_AGENT_SERVICE.abap'), ag4 = codeOnly(agRaw4);
+  const htRaw3 = read('ZCL_AI_AGENT_HTTP.abap'), ht3 = codeOnly(htRaw3);
+  const trRaw2 = read('ZCL_AI_TOOL_REGISTRY.abap'), tr2 = codeOnly(trRaw2);
+  const gdRaw3 = read('ZCL_AI_AGENT_GUARD.abap'), gd3 = codeOnly(gdRaw3);
+  const invRaw2 = read('ZCL_AI_INVENTORY_TOOLS.abap'), inv2 = codeOnly(invRaw2);
+  const cbRaw = read('ZCL_AI_COMBO_SERVICE.abap'), cb = codeOnly(cbRaw);
+  const rqRaw = read('ZCL_AI_RESULT_QUERY.abap'), rq = codeOnly(rqRaw);
+
+  const kbKeys = ['KB_MODEL_ID', 'KB_PUBLIC_MODEL', 'KB_ENABLED', 'KB_AUTO', 'KB_ADAPTER', 'KB_TIMEOUT_SEC', 'KB_MAX_CALLS', 'KB_TOP_K'];
+  check('ZCL_AI_KB_SERVICE：8 个配置键均存在且 ≤ 20 字符，支持 CHAT/SEARCH 适配器、同运行去重、幂等落库与脱敏反馈',
+    kbKeys.every(k => k.length <= 20 && kb.includes("'" + k + "'")) &&
+    /METHOD is_kb_model\./i.test(kb) && /METHOD ask\./i.test(kb) &&
+    /METHOD ask_and_save\./i.test(kb) && /METHOD record_feedback\./i.test(kb) &&
+    /kind\s*=\s*'KB_REQ'/.test(kb) && /kind\s*=\s*'KB_FB'/.test(kb) &&
+    /'SOURCED'/.test(kb) && /'ANSWER_ONLY'/.test(kb) && /'NO_HIT'/.test(kb) &&
+    /'DENIED'/.test(kb) && /'TIMEOUT'/.test(kb) && /'SEARCH'/.test(kb));
+
+  check('ZCL_AI_LLM_CLIENT：新增独立 kb_query 与 parse_kb_sources，不破坏 chat 参数签名',
+    /METHOD kb_query\./i.test(llm) && /METHOD parse_kb_sources\./i.test(llm) &&
+    /ev_reasoning\s+TYPE\s+string\./i.test(llm));
+
+  check('KB_MODEL_ID 全路径角色隔离：主对话、Agent 模型校验/兜底、直连配置、多模态转发均隔离知识模型',
+    /zcl_ai_kb_service=>is_kb_model/.test(methodOf(cs, 'read_model_cfg')) &&
+    /zcl_ai_kb_service=>is_kb_model/.test(methodOf(cs, 'route_model')) &&
+    /zcl_ai_kb_service=>is_kb_model/.test(methodOf(cs, 'chat_fallback')) &&
+    /zcl_ai_kb_service=>ask_and_save/.test(methodOf(cs, 'analyze')) &&
+    /zcl_ai_kb_service=>is_kb_model/.test(methodOf(ag4, 'agent_model_allowed')) &&
+    /zcl_ai_kb_service=>is_kb_model/.test(methodOf(ag4, 'read_agent_model')) &&
+    /zcl_ai_kb_service=>is_kb_model/.test(methodOf(ag4, 'pick_fallback_model')) &&
+    /zcl_ai_kb_service=>is_kb_model/.test(methodOf(ag4, 'brun_direct_llm')) &&
+    /zcl_ai_kb_service=>is_kb_model/.test(methodOf(ag4, 'browser_direct_cfg')) &&
+    /zcl_ai_kb_service=>is_kb_model/.test(methodOf(ag4, 'browser_chat_send')));
+
+  check('知识 HTTP 路由与只读工具：/knowledge/config|ask|feedback 已注册，search_sap_knowledge 与 RAWTEXT 校验已登记',
+    ["'/knowledge/config'", "'/knowledge/ask'", "'/knowledge/feedback'"].every(p => ht3.includes(p)) &&
+    /kb_mode/.test(ht3) && /gc_tool_search_kb/.test(tr2) && /gc_pt_rawtext/.test(tr2) &&
+    /zcl_ai_kb_service=>auto_tool_enabled/.test(tr2) &&
+    /zcl_ai_kb_service=>ask/.test(methodOf(ag4, 'browser_tool')) &&
+    /zcl_ai_kb_service=>ask/.test(methodOf(ag4, 'analyze_agent')));
+
+  check('库存查询增强：库位级核权（不含 M_MSEG_LGO DUMMY 放行全工厂）、MARC/MARA 拆分、六态口径、daily_movement lgort、批次 N+1 与全量汇总',
+    /METHOD check_plant_wide_auth\./i.test(gd3) && /METHOD check_lgort_auth\./i.test(gd3) &&
+    /NO_MATERIAL/.test(inv2) && /NOT_IN_PLANT/.test(inv2) && /NO_LOCATION_STOCK/.test(inv2) && /ZERO_STOCK/.test(inv2) &&
+    /AUTHORIZED_LOCATIONS/.test(inv2) &&
+    /iv_name = 'lgort'/.test(methodOf(inv2, 'tool_daily_movement')) &&
+    /gc_batch_max \+ 1/.test(methodOf(inv2, 'tool_batch_stock')) &&
+    /has_more/.test(methodOf(inv2, 'tool_batch_stock')));
+
+  check('联合对账与聚合保护：apply_reconcile 禁止截断源、粒度确认、保空值待核实、全表排序、禁止对单价/差异率求和',
+    /METHOD apply_reconcile\./i.test(cb) && /truncatedSources/.test(cb) && /来源数据已截断/.test(cb) &&
+    /allow_plant_rollup/.test(cb) && /_DIFF_RATE/.test(cb) && /_RECON_STATUS/.test(cb) &&
+    /待核实/.test(cb) && /仅库存侧有记录/.test(cb) &&
+    /_DIFF_RATE/.test(rq) && /差异率/.test(rq));
+
+  const dpcKb = codeOnly(read('ZCL_ZAI_CHAT_DPC_EXT.abap'));
+  check('本轮不查标记在长文本解析前处理，旧接口均透传，工具只注册一次',
+    dpcKb.indexOf('@@ZAI_KB_OFF@@') >= 0 &&
+    dpcKb.indexOf('@@ZAI_KB_OFF@@') < dpcKb.indexOf('sub = gc_text_prefix') &&
+    (dpcKb.match(/iv_kb_mode\s*=\s*lv_kb_mode/g) || []).length === 3 &&
+    /iv_kb_mode/.test(methodOf(cs, 'analyze')) && /iv_kb_mode/.test(methodOf(ag4, 'analyze_agent')) &&
+    (tr2.match(/tool_id\s*=\s*gc_tool_search_kb/g) || []).length === 1);
+  check('知识配置绑定全员专用模型，检查所有来源后再限条数，隐藏受限回答',
+    /KB_PUBLIC_MODEL/.test(methodOf(kb, 'is_enabled')) && /kb_model_id/.test(methodOf(cs, 'get_models')) &&
+    /iv_mode = 'AUTO' AND is_auto/.test(methodOf(kb, 'ask')) &&
+    /lt_parsed\[ active = abap_false \]/.test(methodOf(kb, 'ask')) &&
+    methodOf(llm, 'parse_kb_sources').indexOf("'visibility'") >= 0 &&
+    methodOf(llm, 'parse_kb_sources').indexOf("'visibility'") < methodOf(llm, 'parse_kb_sources').indexOf('lv_cap'));
+  check('新知识会话保留模式与场景，同会话加锁复查，分段保存和重组长响应',
+    /session_mode\s*=\s*iv_session_mode/.test(methodOf(kb, 'save_qa_once')) &&
+    /agent_type\s*=\s*iv_scene/.test(methodOf(kb, 'save_qa_once')) &&
+    /FOR UPDATE[\s\S]+replay\([\s\S]+INSERT zai_chat_msg/i.test(methodOf(kb, 'save_qa_once')) &&
+    /KB_PART/.test(methodOf(kb, 'ask_and_save')) && /ORDER BY seq/i.test(methodOf(kb, 'replay')) &&
+    /kind <> 'KB_PART'/.test(ag4) && !/trim_result\( iv_text = ls_kb_res-evidence_json/.test(ag4));
+  const wideStock = methodOf(gd3, 'check_plant_wide_auth');
+  check('全厂库存须有全库位授权，物料和采购权限不能替代，部分授权逐行检查',
+    /M_MSEG_LGO/.test(wideStock) && !/M_MATE_WRK|M_BEST_WRK|M_MSEG_WMB|'LGORT' DUMMY/.test(wideStock) &&
+    /has_location_auth/.test(inv2) && /check_lgort_auth/.test(methodOf(inv2, 'tool_batch_stock')));
+  const spec = methodOf(cb, 'parse_spec'), both = methodOf(cb, 'combine_join_agg');
+  check('固定对账前先汇总两侧、绑定原始列、核对单位和无效数量，缺在途不可直接按零计算',
+    /es_spec-join_policy = 'AGG_BOTH'/.test(spec) && /es_spec-join_type = 'FULL'/.test(spec) &&
+    /cs_recon-avail_col = lv_alias/.test(both) && /cs_recon-transit_col = lv_alias/.test(both) &&
+    /ls_bg-invalid/.test(both) && /<ls_g>-invalid/.test(both) && /lv_ref_unit <> <ls_g>-qty_unit/.test(both) &&
+    /lv_ok_t = is_spec-reconcile-confirmed_no_transit/.test(methodOf(cb, 'apply_reconcile')));
+
+  const allV1 = [kbRaw, llmRaw, csRaw, agRaw4, htRaw3, trRaw2, gdRaw3, invRaw2, cbRaw, rqRaw];
+  const allV1Code = [kb, llm, cs, ag4, ht3, tr2, gd3, inv2, cb, rq];
+  check('V1.0 涉及的全部 ABAP 文件满足 7.50 规范（每行 ≤ 255、无 FINAL(、无 FIND PCRE）',
+    allV1.every(r => r.split(/\r?\n/).every(l => l.length <= 255)) &&
+    allV1Code.every(c => !/\bFINAL\(/.test(c) && !/\bFIND\s+PCRE\b/i.test(c)));
+}
+
 console.log('\n' + (fail === 0 ? '全部通过: ' + pass + ' 项' : '失败: ' + fail + ' 项 / 通过: ' + pass + ' 项'));
 process.exit(fail === 0 ? 0 : 1);

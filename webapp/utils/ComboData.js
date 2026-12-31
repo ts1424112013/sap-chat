@@ -479,14 +479,351 @@ sap.ui.define(["zai/chat/utils/ChartRenderer"], function (ChartRenderer) {
                 }).join("\r\n\r\n");
         }
 
+        function isLgortCol(c) {
+                if (!c) { return false; }
+                return /^LGORT$/i.test(String(c.name || "").trim()) ||
+                        /^(库位|庫位|仓码|倉碼|库存地点|庫存地點)$/.test(String(c.label || "").trim());
+        }
+
+        function isRateOrPriceCol(c) {
+                if (!c) { return false; }
+                var sName = String(c.name || "").trim().toUpperCase();
+                var sLbl = String(c.label || "").trim();
+                return sName === "_DIFF_RATE" || /^(NETPR|STPRS|VERPR|KBETR)$/.test(sName) ||
+                        /(PRICE|RATE|PCT|RATIO)/.test(sName) ||
+                        /(单价|單價|差异率|差異率|占比|百分比|%)/.test(sLbl);
+        }
+
+        function fmtCalcNum(v) {
+                if (typeof v !== "number" || !isFinite(v)) { return ""; }
+                var r = Math.round(v * 1000) / 1000;
+                return Object.is(r, -0) ? "0" : String(r);
+        }
+
+        /**
+         * V1.0 §8 库存与需求对账模板（与后端 ZCL_AI_COMBO_SERVICE=>apply_reconcile 同口径）：
+         *  · 固定计算：差额 = 需求 - 可用 - 有效在途；缺口 = max(差额, 0)；绝对差额；差异率（基数 0 → 不可计算）
+         *  · 缺失值绝不填 0：需求有/可用缺 → 待核实；需求缺/可用有 → 仅库存侧有记录
+         *  · 粒度护栏：需求缺库位且库存含库位时，未传 allowPlantRollup=true 明确要求确认
+         *  · 截断护栏：任一来源 truncated=true 时拒绝全量排名
+         *  · 完整先计算再稳定排名（SHORTAGE / ABS_DIFF / DIFF），并列按关联键升序
+         */
+        function reconcile(aDs, aNames, oOpt) {
+                oOpt = Object.assign({}, oOpt);
+                oOpt.demandCol = oOpt.demandCol || oOpt.demand_col;
+                oOpt.availCol = oOpt.availCol || oOpt.avail_col;
+                oOpt.transitCol = oOpt.transitCol || oOpt.transit_col;
+                oOpt.rateBase = oOpt.rateBase || oOpt.rate_base;
+                oOpt.sortBy = oOpt.sortBy || oOpt.sort_by;
+                oOpt.allowPlantRollup = oOpt.allowPlantRollup === true || oOpt.allow_plant_rollup === true;
+                if (!Array.isArray(aDs) || aDs.length < 2 || aDs.length > 3 || aDs.some(function (d) { return !d || !Array.isArray(d.columns) || !Array.isArray(d.rows); })) {
+                        return { status: "ERROR", error: "对账需要需求、库存两份完整来源，可另附一份在途表", columns: [], rows: [] };
+                }
+                var aTruncNames = [];
+                aDs.forEach(function (d, i) {
+                        if (d && d.truncated) { aTruncNames.push((aNames && aNames[i]) || d.name || ("来源" + (i + 1))); }
+                });
+                if (aTruncNames.length) {
+                        return {
+                                status: "ERROR",
+                                code: "TRUNCATED_SOURCE",
+                                error: "来源数据已截断（" + aTruncNames.join("、") + "），不能基于部分数据做全量对账排名，请缩小范围后重跑。",
+                                columns: [], rows: [],
+                                reconcile: { counters: { truncatedSources: aTruncNames.length } }
+                        };
+                }
+
+                var oDem = aDs[0], oInv = aDs[1], oTrn = aDs[2] || null;
+                var findCol = function (oDs, sCol) {
+                        if (!oDs || !sCol) { return -1; }
+                        var n = normLabel(sCol);
+                        for (var i = 0; i < (oDs.columns || []).length; i++) {
+                                if (normLabel(oDs.columns[i].name) === n || normLabel(oDs.columns[i].label) === n) { return i; }
+                        }
+                        return -1;
+                };
+                var aKeyNames = Array.isArray(oOpt.keys) && oOpt.keys.length
+                        ? oOpt.keys
+                        : suggestKeys(oDem, oInv).map(function (p) { return { a: oDem.columns[p.a].name, b: oInv.columns[p.b].name }; });
+                if (!aKeyNames.length) {
+                        return { status: "ERROR", error: "缺少共同关联维度（如工厂/库位/物料）", columns: [], rows: [] };
+                }
+                var aKeyA = aKeyNames.map(function (p) { return findCol(oDem, p.a || p); });
+                var aKeyB = aKeyNames.map(function (p) { return findCol(oInv, p.b || p.a || p); });
+                var aKeyC = oTrn ? aKeyNames.map(function (p) { return findCol(oTrn, p.c || p.b || p.a || p); }) : [];
+                if (aKeyA.some(function (i) { return i < 0; }) || aKeyB.some(function (i) { return i < 0; }) ||
+                    (oTrn && aKeyC.some(function (i) { return i < 0; }))) {
+                        return { status: "ERROR", error: "关联键在来源表中不存在，请核对字段名", columns: [], rows: [] };
+                }
+
+                // 粒度护栏：需求表缺库位而库存表含库位，未确认按工厂汇总前禁止把工厂需求分发到每个库位
+                var bKeyHasLgort = aKeyA.some(function (i) { return isLgortCol(oDem.columns[i]); });
+                if (!bKeyHasLgort && !oOpt.allowPlantRollup) {
+                        var bDemLg = (oDem.columns || []).some(isLgortCol);
+                        var bInvLg = (oInv.columns || []).some(isLgortCol);
+                        if (!bDemLg && bInvLg) {
+                                return {
+                                        status: "ERROR",
+                                        code: "GRANULARITY_CONFIRM",
+                                        error: "需求表缺少库位维度而库存表包含库位，请先确认是否按工厂汇总核对（确认后设置 allowPlantRollup=true），系统不会将工厂需求分发到每个库位。",
+                                        columns: [], rows: []
+                                };
+                        }
+                }
+
+                var iDemVal = findCol(oDem, oOpt.demandCol || "DEMAND");
+                var iAvlVal = findCol(oInv, oOpt.availCol || "AVAIL");
+                var iTrnVal = oTrn
+                        ? findCol(oTrn, oOpt.transitCol || "TRANSIT")
+                        : (oOpt.transitCol ? findCol(oInv, oOpt.transitCol) : -1);
+                var iCutoffCol = oOpt.cutoffCol && oTrn ? findCol(oTrn, oOpt.cutoffCol) : -1;
+                var sCutoff = oOpt.cutoffDate ? normKey(oOpt.cutoffDate) : "";
+                var bNoTransit = oOpt.confirmedNoTransit === true || oOpt.confirmed_no_transit === true;
+                if ((bNoTransit && (oTrn || oOpt.transitCol)) || ((oTrn || oOpt.transitCol) && iTrnVal < 0) ||
+                    (!oTrn && iTrnVal === iAvlVal && iAvlVal >= 0) || (sCutoff && iCutoffCol < 0)) {
+                        return { status: "ERROR", error: "请核对在途来源、在途数量列及截止日期列，不能重复使用可用库存列", columns: [], rows: [] };
+                }
+                if (iDemVal < 0 || iAvlVal < 0) {
+                        return { status: "ERROR", error: "未找到需求列或可用库存列，请核对列名", columns: [], rows: [] };
+                }
+
+                if (isRateOrPriceCol(oDem.columns[iDemVal]) || isRateOrPriceCol(oInv.columns[iAvlVal]) ||
+                    (iTrnVal >= 0 && isRateOrPriceCol((oTrn || oInv).columns[iTrnVal])) ||
+                    aKeyA.includes(iDemVal) || aKeyB.includes(iAvlVal) || (oTrn ? aKeyC : aKeyB).includes(iTrnVal)) {
+                        return { status: "ERROR", error: "对账数量列不能使用单价、百分比或关联键", columns: [], rows: [] };
+                }
+
+                // 各来源按相同维度先汇总，检测数量单位冲突
+                var bMissingKey = false;
+                var aggSource = function (oDs, aK, iVal, sSrcName, iCutCol, sCutMax) {
+                        var m = Object.create(null);
+                        var iUnit = findCol(oDs, oOpt.unitCol || "MEINS");
+                        if (iUnit < 0) {
+                                iUnit = oDs.columns.findIndex(function (c) {
+                                        return unitColumn(c) && !/^(WAERS|CURRENCY)$/i.test(c.name) &&
+                                                !/^(币种|幣別|币别|货币|貨幣)$/.test(c.label);
+                                });
+                        }
+                        var iUnitConflicts = 0;
+                        (oDs.rows || []).forEach(function (r) {
+                                if (iCutCol >= 0 && sCutMax) {
+                                        var sDt = normKey(r[iCutCol]);
+                                        if (!sDt || sDt > sCutMax) { return; }
+                                }
+                                var aParts = aK.map(function (ci) { return normKey(r[ci]); });
+                                if (aParts.indexOf("") >= 0) { bMissingKey = true; return; }
+                                var sk = JSON.stringify(aParts);
+                                var g = m[sk];
+                                if (!g) {
+                                        g = m[sk] = {
+                                                keyCells: aK.map(function (ci) { return r[ci] == null ? "" : String(r[ci]); }),
+                                                tieKey: aParts.join("|"),
+                                                count: 0, sum: 0, hasNum: false, unit: ""
+                                        };
+                                }
+                                g.count++;
+                                if (iUnit >= 0) {
+                                        var su = String(r[iUnit] || "").trim().toUpperCase();
+                                        if (!su) { iUnitConflicts++; }
+                                        else {
+                                                if (!g.unit) { g.unit = su; }
+                                                else if (g.unit !== su) { g.mixed = true; iUnitConflicts++; }
+                                        }
+                                }
+                                var raw = r[iVal];
+                                var v = ChartRenderer.normNum(raw);
+                                if (!Number.isFinite(v) || /%/.test(String(raw))) { g.invalid = true; }
+                                else { g.sum += v; g.hasNum = true; }
+                        });
+                        return { map: m, unitConflicts: iUnitConflicts, name: sSrcName };
+                };
+
+                var gDem = aggSource(oDem, aKeyA, iDemVal, (aNames && aNames[0]) || oDem.name || "需求表", -1, "");
+                var gInv = aggSource(oInv, aKeyB, iAvlVal, (aNames && aNames[1]) || oInv.name || "库存表", -1, "");
+                var gTrn = oTrn && iTrnVal >= 0
+                        ? aggSource(oTrn, aKeyC, iTrnVal, (aNames && aNames[2]) || oTrn.name || "在途表", iCutoffCol, sCutoff)
+                        : (!oTrn && iTrnVal >= 0 ? aggSource(oInv, aKeyB, iTrnVal, (aNames && aNames[1]) || oInv.name || "库存表", -1, "") : null);
+
+                if (bMissingKey) {
+                        return { status: "ERROR", error: "对账关联列存在空值，请核实来源后重试", columns: [], rows: [] };
+                }
+                var iUnitErr = gDem.unitConflicts + gInv.unitConflicts + (gTrn ? gTrn.unitConflicts : 0);
+                if (iUnitErr > 0) {
+                        return {
+                                status: "ERROR",
+                                code: "UNIT_CONFLICT",
+                                error: "同一对账维度的单位缺失或不一致（" + iUnitErr + " 处），请将单位/币种加入关联维度拆分后再对账。",
+                                columns: [], rows: [],
+                                reconcile: { counters: { unitConflicts: iUnitErr } }
+                        };
+                }
+
+                // 收集全外连接键集
+                var mAllKeys = Object.create(null);
+                var aAllKeys = [];
+                [gDem.map, gInv.map, gTrn ? gTrn.map : null].forEach(function (mp) {
+                        if (!mp) { return; }
+                        Object.keys(mp).forEach(function (sk) {
+                                if (!mAllKeys[sk]) {
+                                        mAllKeys[sk] = mp[sk];
+                                        aAllKeys.push(sk);
+                                }
+                        });
+                });
+
+                var sRateBase = String(oOpt.rateBase || "DEMAND").toUpperCase() === "AVAIL" ? "AVAIL" : "DEMAND";
+                var sSortBy = String(oOpt.sortBy || "SHORTAGE").toUpperCase();
+                if (["SHORTAGE", "ABS_DIFF", "DIFF"].indexOf(sSortBy) < 0) { sSortBy = "SHORTAGE"; }
+                var sFormula = "差额 = 需求量 - 可用库存 - 有效在途；缺口 = max(差额, 0)；差异率基数为 0 时显示不可计算";
+
+                if (bNoTransit) { sFormula += "（已确认无在途，按零计算）"; }
+                var aCols = aKeyA.map(function (ci) {
+                        var c = oDem.columns[ci];
+                        return { name: c.name, label: lab(c, ci), numeric: false };
+                });
+                aCols.push(
+                        { name: "_DEMAND", label: "需求量", numeric: true },
+                        { name: "_AVAIL", label: "可用库存", numeric: true },
+                        { name: "_TRANSIT", label: "有效在途", numeric: true },
+                        { name: "_DIFF", label: "差额", numeric: true },
+                        { name: "_ABS_DIFF", label: "绝对差额", numeric: true },
+                        { name: "_SHORTAGE", label: "缺口", numeric: true },
+                        { name: "_SURPLUS", label: "富余", numeric: true },
+                        { name: "_DIFF_RATE", label: "差异率", numeric: false, nonAdditive: true },
+                        { name: "_RECON_STATUS", label: "对账状态", numeric: false }
+                );
+
+                var oCounters = {
+                        total: 0, shortage: 0, surplus: 0, balanced: 0,
+                        pending: 0, stockOnly: 0, duplicateFanout: 0, unitConflicts: 0, truncatedSources: 0
+                };
+                var aEntries = [];
+                aAllKeys.forEach(function (sk, idx0) {
+                        var d = gDem.map[sk], inv = gInv.map[sk], trn = gTrn ? gTrn.map[sk] : null;
+                        var units = [d, inv, trn].filter(Boolean).map(function (g) { return g.unit; });
+                        if (units.some(function (u) { return u !== units[0]; })) {
+                                oCounters.unitConflicts++;
+                        }
+                        var aKeyCells = (d || inv || trn).keyCells;
+                        var sTie = (d || inv || trn).tieKey;
+                        var bHasD = !!(d && d.hasNum && !d.invalid);
+                        var bHasA = !!(inv && inv.hasNum && !inv.invalid);
+                        var nD = bHasD ? d.sum : null;
+                        var nA = bHasA ? inv.sum : null;
+                        var nT = trn && trn.hasNum && !trn.invalid ? trn.sum : (bNoTransit ? 0 : null);
+
+                        var sDiff = "", sAbs = "", sShort = "", sSurp = "", sRate = "", sStatus = "";
+                        var iBucket = 1, nPrimary = 0;
+                        if (bHasD && bHasA && nT !== null) {
+                                var nDiff = nD - nA - nT;
+                                // 消除浮点相减产生的尾差，避免显示“缺口 0”。
+                                if (Math.abs(nDiff) <= Number.EPSILON * (Math.abs(nD) + Math.abs(nA) + Math.abs(nT))) { nDiff = 0; }
+                                var nAbs = Math.abs(nDiff);
+                                var nShort = nDiff > 0 ? nDiff : 0;
+                                var nSurp = nDiff < 0 ? -nDiff : 0;
+                                var nBase = sRateBase === "AVAIL" ? nA : nD;
+                                sDiff = fmtCalcNum(nDiff);
+                                sAbs = fmtCalcNum(nAbs);
+                                sShort = fmtCalcNum(nShort);
+                                sSurp = fmtCalcNum(nSurp);
+                                sRate = nBase === 0 ? "不可计算" : fmtCalcNum((nDiff * 100) / nBase) + "%";
+                                if (nShort > 0) { sStatus = "缺口"; oCounters.shortage++; }
+                                else if (nSurp > 0) { sStatus = "富余"; oCounters.surplus++; }
+                                else { sStatus = "平衡"; oCounters.balanced++; }
+                                iBucket = 0;
+                                nPrimary = sSortBy === "ABS_DIFF" ? nAbs : (sSortBy === "DIFF" ? nDiff : nShort);
+                        } else if (!d && bHasA) {
+                                sStatus = "仅库存侧有记录";
+                                oCounters.stockOnly++;
+                                iBucket = 2;
+                        } else {
+                                sStatus = "待核实";
+                                oCounters.pending++;
+                                iBucket = 1;
+                        }
+                        var aRow = aKeyCells.concat([
+                                bHasD ? fmtCalcNum(nD) : "",
+                                bHasA ? fmtCalcNum(nA) : "",
+                                nT !== null ? fmtCalcNum(nT) : "",
+                                sDiff, sAbs, sShort, sSurp, sRate, sStatus
+                        ]);
+                        aEntries.push({
+                                row: aRow,
+                                bucket: iBucket,
+                                primary: nPrimary,
+                                tieKey: sTie,
+                                idx: idx0,
+                                trace: {
+                                        keys: aKeyA.map(function (ci, k) { return { name: lab(oDem.columns[ci], ci), value: aKeyCells[k] }; }),
+                                        counts: {
+                                                demandRows: d ? d.count : 0,
+                                                availRows: inv ? inv.count : 0,
+                                                transitRows: trn ? trn.count : 0
+                                        },
+                                        values: { demand: bHasD ? nD : null, avail: bHasA ? nA : null, transit: nT, diff: sDiff, shortage: sShort, diffRate: sRate, status: sStatus },
+                                        formula: sFormula
+                                }
+                        });
+                });
+
+                if (oCounters.unitConflicts > 0) {
+                        return {
+                                status: "ERROR",
+                                code: "UNIT_CONFLICT",
+                                error: "需求、库存或在途表存在 " + oCounters.unitConflicts + " 组单位不一致，请先统一或按单位拆分后再对账。",
+                                columns: [], rows: [],
+                                reconcile: { counters: oCounters }
+                        };
+                }
+
+                // 全量先算后排：主值降序，并列按关联键（工厂/库位/物料）升序稳定排序
+                aEntries.sort(function (x, y) {
+                        if (x.bucket !== y.bucket) { return x.bucket - y.bucket; }
+                        if (y.primary !== x.primary) { return y.primary - x.primary; }
+                        if (x.tieKey !== y.tieKey) { return x.tieKey < y.tieKey ? -1 : 1; }
+                        return x.idx - y.idx;
+                });
+
+                oCounters.total = aEntries.length;
+                var aSrcMeta = aDs.map(function (d, i) {
+                        return {
+                                name: (aNames && aNames[i]) || (d && d.name) || ("来源" + (i + 1)),
+                                artifactId: (oOpt.artifactIds && oOpt.artifactIds[i]) || (d && d.artifactId) || "",
+                                rows: (d && d.rows) ? d.rows.length : 0,
+                                truncated: !!(d && d.truncated)
+                        };
+                });
+                return {
+                        name: oOpt.title || "库存与需求对账表",
+                        status: "OK",
+                        columns: aCols,
+                        rows: aEntries.map(function (e) { return e.row; }),
+                        rowTraces: aEntries.map(function (e) { return e.trace; }),
+                        total: aEntries.length,
+                        truncated: false,
+                        reconcile: {
+                                enabled: true,
+                                formula: sFormula,
+                                sortBy: sSortBy,
+                                rateBase: sRateBase,
+                                sources: aSrcMeta,
+                                counters: oCounters
+                        },
+                        note: "对账完成（" + sFormula + "）：缺口 " + oCounters.shortage + " 项、富余 " + oCounters.surplus +
+                                " 项、平衡 " + oCounters.balanced + " 项、待核实 " + oCounters.pending + " 项、仅库存侧 " + oCounters.stockOnly + " 项。"
+                };
+        }
+
         return {
                 SRC_LABEL: SRC_LABEL,
                 normKey: normKey,
                 isNonMeasure: isNonMeasure,
+                isRateOrPriceCol: isRateOrPriceCol,
                 suggestKeys: suggestKeys,
                 suggestMode: suggestMode,
                 append: append,
                 join: join,
+                reconcile: reconcile,
                 sideCsv: sideCsv,
                 truncInfo: truncInfo,
                 truncNotes: truncNotes,

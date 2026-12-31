@@ -325,6 +325,14 @@ CLASS zcl_zai_chat_dpc_ext IMPLEMENTATION.
       ENDCASE.
     ENDLOOP.
 
+    " 只允许关闭本轮查询，不能由客户端开启权限。先剥离标记，再解析长文本引用。
+    DATA lv_kb_mode TYPE string.
+    CONSTANTS lc_kb_off TYPE string VALUE `@@ZAI_KB_OFF@@`.
+    IF find( val = lv_question sub = lc_kb_off ) = 0.
+      lv_kb_mode = 'OFF'.
+      lv_question = substring( val = lv_question off = strlen( lc_kb_off ) ).
+    ENDIF.
+
     " V15.6: 长文本通道 —— 前端把太长的问题先存进 ChatTexts, 这里只收到引用, 换回原文
     " (AnalyzeCode / AnalyzeAgent / AnalyzeTask 共用 lv_question, 一处换完即可)
     IF find( val = lv_question sub = gc_text_prefix ) = 0.
@@ -569,6 +577,7 @@ CLASS zcl_zai_chat_dpc_ext IMPLEMENTATION.
 
         zcl_ai_chat_service=>analyze(
           EXPORTING iv_session_id   = lv_session
+                    iv_kb_mode = lv_kb_mode
                     iv_question     = lv_question
                     iv_model_id     = lv_model
                     iv_program_name = lv_prog
@@ -590,6 +599,7 @@ CLASS zcl_zai_chat_dpc_ext IMPLEMENTATION.
 
         zcl_ai_agent_service=>analyze_agent(
           EXPORTING iv_session_id = lv_session
+                    iv_kb_mode = lv_kb_mode
                     iv_question   = lv_question
                     iv_model_id   = lv_model
                     iv_skill_id   = 'NONE' " 旧接口不隐式继承新入口的技能
@@ -759,6 +769,7 @@ CLASS zcl_zai_chat_dpc_ext IMPLEMENTATION.
         " V15.1: FocusedArtifactId 透传(候选值; 归属/会话/READY 由后端校验)
         zcl_ai_agent_service=>analyze_agent(
           EXPORTING iv_session_id        = lv_session
+                    iv_kb_mode = lv_kb_mode
                     iv_question          = lv_question
                     iv_model_id          = lv_model
                     iv_focus_artifact_id = lv_at_fid

@@ -771,7 +771,11 @@ sap.ui.define([
 							(oCr.truncated === "X" ? "。统计覆盖全部参与行，组合明细只保存了一部分" : "。统计由后端按全部参与行计算")) + "。";
 				},
 				decorate: function (oE) {
-					oE.combo = { sources: aSrc, mode: oCr.mode, note: oSum.note || "" };
+					oE.combo = { sources: aSrc, mode: oCr.mode, note: oSum.note || "", reconcile: oSum.reconcile || null };
+					var oDs0 = oE.analysis && oE.analysis.datasets && oE.analysis.datasets[0];
+					if (oDs0 && oSum.reconcile) {
+						oDs0.reconcile = Object.assign({ sources: aSrc }, oSum.reconcile);
+					}
 					oE.runHtml = that._cbxCardHtml(oE);
 				}
 			});

@@ -182,8 +182,10 @@ sap.ui.define([
                   */
                 _syncModelList: function () {
                         var oChat = this.getView().getModel("chat");
+                        var sKbId = this._kbModelId ? this._kbModelId() : "";
                         var aAll = (oChat.getProperty("/models") || []).filter(function (m) {
-                                return m.ModelId && m.ModelId.toUpperCase() !== "AUTO" && m.IsActive === "X";
+                                var sId = String((m && m.ModelId) || "").toUpperCase();
+                                return sId && sId !== "AUTO" && m.IsActive === "X" && (!sKbId || sId !== sKbId);
                         });
                         var aAllow = [];
                         if (oChat.getProperty("/workspaceMode") === "AGENT" && this._mAgentModelRules) {
@@ -196,7 +198,22 @@ sap.ui.define([
                         });
                         oChat.setProperty("/modelsView", aView);
                         var sCur = oChat.getProperty("/currentModel");
-                        if (!aView.some(function (m) { return m.ModelId === sCur; })) {
+                        var sCurUp = String(sCur || "").toUpperCase();
+                        // V1.0 §4.1: 历史偏好指向知识专用模型时，绝不静默换成另一主模型；若知识服务已启用，自动切到「只查知识」提示
+                        if (sKbId && sCurUp === sKbId) {
+                                var oKb = oChat.getProperty("/kb") || {};
+                                if (oKb.visible && this._kbSetTurnMode) {
+                                        this._kbSetTurnMode("ONLY");
+                                }
+                                var oMainFallback = aView[0];
+                                oChat.setProperty("/currentModel", oMainFallback ? oMainFallback.ModelId : "");
+                                if (!this._bKbPrefNoticed) {
+                                        this._bKbPrefNoticed = true;
+                                        MessageToast.show(oKb.visible
+                                                ? "上次使用的知识专用模型已独立到「公司知识 → 只查知识」入口"
+                                                : "上次使用的知识专用模型当前未开放，请在输入框改选主模型");
+                                }
+                        } else if (!aView.some(function (m) { return m.ModelId === sCur; })) {
                                 var sLast = this._lastModel();
                                 var oDefault = aView.filter(function (m) { return m.ModelId === sLast; })[0] || aView[0];
                                 oChat.setProperty("/currentModel", oDefault ? oDefault.ModelId : "");

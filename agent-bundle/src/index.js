@@ -24,7 +24,7 @@ import { buildXlsx, buildDocx, officeToText, parseCsv, csvValue, resultSheet } f
 import { lintAbap, lintText } from "./abap-lint.js";
 import { withTableRefs, withoutTableRefs, selectResultTables, mergeDatasetBatches } from "./result-tables.js";
 
-export const VERSION = "0.19.0";
+export const VERSION = "0.20.0";
 export const MEMORY_FILE = "/灵犀记忆.md";
 /** 记忆上限（字符）：超过时只载入前这么多，回答后让模型整理一次 */
 export const MEMORY_MAX_CHARS = 6000;
@@ -314,15 +314,60 @@ async function makeTitle(model, question, answer, signal) {
 }
 
 /**
- * 11.10 #04 原样重试：权限 / 不存在这类错误重试也不会成功。
- * 工具结果里先提醒模型；同一工具 + 同样参数再失败就由引擎直接停下（见 run() 里的 failGuard）。
+ * 11.10 #04 原样重试 + V1.0 §7.2 错误分类解耦：
+ * 将「能否重试（retryable）」与「失败原因（category）」拆开，避免参数/嵌套/语法错被误报成权限问题。
  */
-export const NO_RETRY_RE = /权限|未授权|没有授权|无权|not authori[sz]ed|no authori[sz]ation|forbidden|\b403\b|不存在|does not exist|not found|未找到|找不到|未登记|不在白名单|不允许/i;
-export const QUOTA_RE = /已达.*(?:上限|次数上限)|次数已达上限|调用已达上限/;
+export const NO_RETRY_RE = /权限|未授权|没有授权|无权|not authori[sz]ed|no authori[sz]ation|forbidden|\b403\b|不存在|does not exist|not found|未找到|找不到|未登记|不在白名单|不允许|参数被拒绝|缺少必填参数|不接受参数|不是合法的/i;
+export const QUOTA_RE = /已达.*(?:上限|次数上限)|次数已达上限|调用已达上限|KB_MAX_CALLS/;
+const PARAM_ERR_RE = /参数被拒绝|含嵌套对象|含嵌套数组|外层对象不完整|不是合法的键值对|不接受参数|缺少必填参数|参数重复|不是合法的(?:工厂|料号|日期)|格式应为|超过\s*\d+\s*字符上限|筛选列|分组列|聚合列|返回列|排序列|语法错误|必须先\s*describe_table|INVALID_PARAM|INVALID_QUERY|QUERY_TOO_LONG/i;
+const AUTH_DENIED_RE = /没有.*权限|权限拒绝|未授权|没有授权|无权|not authori[sz]ed|no authori[sz]ation|S_TABU_|M_MATE_WRK|M_MSEG_|KB_DENIED|status"\s*:\s*"DENIED/i;
+const GATEWAY_403_RE = /(?:HTTP\s*403|\b403\b|forbidden)/i;
+const GATEWAY_IP_RE = /\b(?:ip|whitelist|allowlist)\b|白名单|来源被拒|来源.*限制/i;
+const TIMEOUT_ERR_RE = /(?:HTTP\s*504|\b504\b|timeout|超时|KB_TIMEOUT|aborted|中断)/i;
+const EMPTY_DATA_RE = /"record_?[Ss]tatus"\s*:\s*"(?:NO_LOCATION_STOCK|ZERO_STOCK|NO_MATERIAL|NOT_IN_PLANT)"|"status"\s*:\s*"NO_HIT"|无库存记录|当日无收发|未找到匹配资料/i;
+
 const NO_RETRY_HINT = "\n（这类错误重试也不会成功：不要用同样的参数再调用；换别的办法，换不了就告诉用户缺什么。）";
+const PARAM_ERR_HINT = "\n（参数或字段格式被后端拒绝，请按报错修正具体字段名或格式后再试一次；不要原样重发，也不要归因于权限不足。）";
 const QUOTA_HINT = "\n（本次运行该工具的调用次数已用完，换条件重试或派子代理也会被拒绝（子代理共用本次运行的配额）：不要再调用这个工具，请直接基于已查到的结果回答。）";
 /** 同一工具 + 同样参数失败到这么多次就停：确定性错误 2 次，其他（超时等）3 次；整轮连续失败到 6 次也停 */
 export const FAIL_LIMIT = { same: 3, sameNoRetry: 2, inARow: 6 };
+
+/**
+ * 错误分类器（V1.0 §7.2）：返回 { category, retryable, code, isIpBlock, detail }
+ * category: PARAM_ERROR | EMPTY_DATA | SAP_AUTH_DENIED | GATEWAY_403 | TIMEOUT_504 | QUOTA | UNKNOWN
+ */
+export function classifyToolError(text, extra = {}) {
+  const s = String(text || "");
+  let parsed = null;
+  const trimmed = s.trim();
+  if (trimmed.startsWith("{")) {
+    try { parsed = JSON.parse(trimmed); } catch { /* ignore */ }
+  }
+  const code = String(extra.code || parsed?.errorCode || parsed?.error_code || parsed?.status || "").toUpperCase();
+  const detail = String(parsed?.message || parsed?.error || parsed?.note || s).replace(/^(Error:\s*|工具执行失败[:：]\s*)/, "").split("\n")[0].trim();
+
+  if (QUOTA_RE.test(s) || code === "KB_MAX_CALLS") {
+    return { category: "QUOTA", retryable: false, code: code || "QUOTA", isIpBlock: false, detail };
+  }
+  if (PARAM_ERR_RE.test(s) || ["PARAM_ERROR", "INVALID_PARAM", "INVALID_QUERY", "QUERY_TOO_LONG"].includes(code)) {
+    return { category: "PARAM_ERROR", retryable: false, code: code || "PARAM_ERROR", isIpBlock: false, detail };
+  }
+  if (extra.httpStatus === 403 || (GATEWAY_403_RE.test(s) && !AUTH_DENIED_RE.test(s))) {
+    const isIpBlock = GATEWAY_IP_RE.test(s);
+    return { category: "GATEWAY_403", retryable: false, code: isIpBlock ? "GATEWAY_403_IP" : "GATEWAY_403", isIpBlock, detail };
+  }
+  if (AUTH_DENIED_RE.test(s) || code === "DENIED" || code === "KB_DENIED" || code === "KB_DISABLED") {
+    return { category: "SAP_AUTH_DENIED", retryable: false, code: code || "SAP_AUTH_DENIED", isIpBlock: false, detail };
+  }
+  if (extra.httpStatus === 504 || TIMEOUT_ERR_RE.test(s) || code === "TIMEOUT" || code === "KB_TIMEOUT") {
+    return { category: "TIMEOUT_504", retryable: true, code: code || "TIMEOUT_504", isIpBlock: false, detail };
+  }
+  if (EMPTY_DATA_RE.test(s) || code === "NO_HIT") {
+    return { category: "EMPTY_DATA", retryable: false, code: code || "EMPTY_DATA", isIpBlock: false, detail };
+  }
+  const notFoundNoRetry = NO_RETRY_RE.test(s);
+  return { category: notFoundNoRetry ? "NOT_FOUND" : "UNKNOWN", retryable: !notFoundNoRetry, code: code || "UNKNOWN", isIpBlock: false, detail };
+}
 
 function stableArgs(a) {
   if (a == null || typeof a !== "object") return JSON.stringify(a == null ? "" : a);
@@ -331,9 +376,8 @@ function stableArgs(a) {
 }
 
 /**
- * 失败计数：返回 null = 继续；返回 {reason, tool, noRetry, quota} = 该停了。
- * 成功的一步会清零「连续失败」，但同一调用的失败次数保留（隔几步再原样调一次照样算）。
- * 次数耗尽（quota）按工具名本身累计：换 SQL / 换参数再试同样直接停下，避免无意义空转。
+ * 失败计数：返回 null = 继续；返回 {reason, tool, noRetry, quota, category, code} = 该停了。
+ * 有效空数据（EMPTY_DATA）不计入失败。
  */
 export function createFailGuard(limit = FAIL_LIMIT) {
   const byKey = new Map();
@@ -341,33 +385,140 @@ export function createFailGuard(limit = FAIL_LIMIT) {
   return {
     note(toolName, args, ok, text) {
       if (ok) { inARow = 0; return null; }
-      inARow++;
       const s = String(text || "");
-      const quota = QUOTA_RE.test(s);
-      const noRetry = quota || NO_RETRY_RE.test(s);
+      const cls = classifyToolError(s);
+      if (cls.category === "EMPTY_DATA") { inARow = 0; return null; }
+      inARow++;
+      const quota = cls.category === "QUOTA";
+      const noRetry = !cls.retryable || quota || NO_RETRY_RE.test(s);
       const key = quota ? toolName + "|__QUOTA__" : toolName + "|" + stableArgs(args);
       const n = (byKey.get(key) || 0) + 1;
       byKey.set(key, n);
-      if (n >= (noRetry ? limit.sameNoRetry : limit.same)) return { reason: "same", tool: toolName, count: n, noRetry, quota, text: s };
-      if (inARow >= limit.inARow) return { reason: "inARow", tool: toolName, count: inARow, noRetry, quota, text: s };
+      if (n >= (noRetry ? limit.sameNoRetry : limit.same)) {
+        return { reason: "same", tool: toolName, count: n, noRetry, quota, category: cls.category, code: cls.code, isIpBlock: cls.isIpBlock, text: s };
+      }
+      if (inARow >= limit.inARow) {
+        return { reason: "inARow", tool: toolName, count: inARow, noRetry, quota, category: cls.category, code: cls.code, isIpBlock: cls.isIpBlock, text: s };
+      }
       return null;
     }
   };
 }
 
-export function loopStopAnswer(stop, label) {
+export function loopStopAnswer(stop, label, runId = "") {
   const why = String(stop.text || "").replace(/^(Error:\s*|工具执行失败[:：]\s*)/, "").split("\n")[0].slice(0, 200);
-  const head = stop.quota
-    ? `工具（${stop.tool || label}）的调用次数已达本次运行上限（连续尝试 ${stop.count} 次），继续重试也会被拒绝，我先停下来。`
-    : stop.reason === "same"
-      ? `同一步（${label}）用同样的条件已经失败 ${stop.count} 次，再试结果也一样，我先停下来。`
-      : `连续 ${stop.count} 步都失败了，我先停下来，免得空转。`;
-  const tip = stop.quota
-    ? "可以直接基于上面已经查到的结果继续追问，或缩小范围后重新提问。"
-    : stop.noRetry
-      ? "看起来是权限不够或对象不存在：如果确实需要，可以在灵犀里申请对应权限，或者换个说法 / 指定别的报表再问我。"
-      : "可以稍后再试，或者换个说法再问我。";
-  return `${head}\n\n最后一次的错误：${why || "未知原因"}\n\n${tip}`;
+  const category = stop.category || classifyToolError(stop.text || "").category;
+  const traceNote = runId ? `\n\n定位编号：${runId}` : "";
+
+  if (category === "QUOTA" || stop.quota) {
+    return `工具（${stop.tool || label}）的调用次数已达本次运行上限（连续尝试 ${stop.count} 次），继续重试也会被拒绝，我先停下来。\n\n最后一次的错误：${why || "次数已达上限"}\n\n可以直接基于上面已经查到的结果继续追问，或缩小范围后重新提问。${traceNote}`;
+  }
+  if (category === "PARAM_ERROR") {
+    return `同一步（${label}）因参数或字段格式不被识别已失败 ${stop.count} 次，相关业务查询尚未执行，已停止重复提交。\n\n具体原因：${why || "参数格式校验未通过"}\n\n请核对字段名、参数格式或表结构后重新提问（这不是权限不足）。${traceNote}`;
+  }
+  if (category === "SAP_AUTH_DENIED") {
+    return `同一步（${label}）用同样的条件已经失败 ${stop.count} 次，再试结果也一样，我先停下来。\n\n最后一次的错误：${why || "缺少对应 SAP 查询权限"}\n\n这是 SAP 授权拒绝，已停止对应查询：如确实需要，可以在灵犀里申请对应权限，或调整到已授权的范围再问我。${traceNote}`;
+  }
+  if (category === "GATEWAY_403") {
+    const tip = stop.isIpBlock
+      ? "请求来源 IP 被网关限制：请切回已批准的 SAP 转发路径（关闭浏览器直连）或联系管理员核对白名单。"
+      : "接口网关返回 403 访问被拒：请按实际返回核查地址、凭据或网关策略，也可切回 SAP 转发路径重试。";
+    return `请求被网关拒绝（HTTP 403），已停止重复尝试。\n\n具体返回：${why || "HTTP 403"}\n\n${tip}${traceNote}`;
+  }
+  if (category === "TIMEOUT_504") {
+    return `同一步（${label}）连续超时（已尝试 ${stop.count} 次），保留已完成步骤，先停下来。\n\n最后一次的错误：${why || "响应超时"}\n\n可缩小查询范围后重新提问，已完成的只读结果不会丢失。${traceNote}`;
+  }
+  if (category === "NOT_FOUND") {
+    return `同一步（${label}）用同样的条件已经失败 ${stop.count} 次，再试结果也一样，我先停下来。\n\n最后一次的错误：${why || "对象或报表不存在"}\n\n请核对对象名、表名或报表编号是否正确，或换个说法再问我。${traceNote}`;
+  }
+  const head = stop.reason === "same"
+    ? `同一步（${label}）已失败 ${stop.count} 次，我先停下来，避免空转。`
+    : `连续 ${stop.count} 步都失败了，我先停下来，免得空转。`;
+  return `${head}\n\n最后一次的错误：${why || "未知原因"}\n\n请基于上面已完成的结果核对，未核实项可提供定位编号排查（无法判断为权限问题）。${traceNote}`;
+}
+
+// 每次检索都可能从 K1 起号。先给本轮的每条资料唯一编号，再把同一份结果交给模型和界面。
+export function registerKnowledgeEvidence(ev, records) {
+  const refMap = new Map();
+  const sources = [];
+  const offset = records.reduce((n, r) => n + (r.sources?.length || 0), 0);
+  if (ev.ok !== false && ev.status === "SOURCED" && Array.isArray(ev.sources)) {
+    for (const src of ev.sources) {
+      const key = String(src?.ref || "").toUpperCase();
+      if (!/^K[1-9]\d*$/.test(key) || refMap.has(key)) continue;
+      const ref = "K" + (offset + sources.length + 1);
+      refMap.set(key, ref);
+      sources.push({ ...src, ref, traceId: ev.traceId || "" });
+    }
+  }
+  const answer = String(ev.answer || "").replace(/[\[【]\s*(K\d+)\s*[\]】]/gi, (_match, key) => {
+    const ref = refMap.get(key.toUpperCase());
+    return ref ? "[" + ref + "]" : "";
+  });
+  const status = ev.status === "SOURCED" && !sources.length ? "ANSWER_ONLY" : ev.status;
+  const normalized = { ...ev, answer, status, sources };
+  records.push(normalized);
+  return normalized;
+}
+
+/**
+ * 公司知识引用校验（V1.0 §4.2 / §5.1 / K02 / K03）：
+ * 校验回答中类似 [K1] / 【K1】 的公司知识引用是否全部属于本轮已授权的 SOURCED 来源；
+ * 拦截并剥离未授权或虚构引用，避免在 ANSWER_ONLY / NO_HIT 下出现假出处。
+ */
+export function verifyKnowledgeCitations(answer, kbRecords) {
+  const records = Array.isArray(kbRecords) ? kbRecords : [];
+  if (!records.length) {
+    return { answer: String(answer || ""), blockedRefs: [], evidence: null };
+  }
+  const validSources = [];
+  const validRefs = new Set();
+  let lastStatus = "";
+  let lastTraceId = "";
+  let needsSapVerify = false;
+  let lastMessage = "";
+  for (const r of records) {
+    if (!r || typeof r !== "object") continue;
+    const st = String(r.status || "").toUpperCase();
+    if (st) lastStatus = st;
+    if (r.traceId) lastTraceId = String(r.traceId);
+    if (r.needsSapVerify) needsSapVerify = true;
+    if (r.message) lastMessage = String(r.message);
+    if (st === "SOURCED" && Array.isArray(r.sources)) {
+      for (const s of r.sources) {
+        if (!s || !s.ref) continue;
+        const ref = String(s.ref).toUpperCase();
+        if (!validRefs.has(ref)) {
+          validRefs.add(ref);
+          validSources.push({ ...s, ref, traceId: r.traceId || s.traceId || "" });
+        }
+      }
+    }
+  }
+  const blockedRefs = [];
+  let text = String(answer || "");
+  text = text.replace(/(\[|【)\s*(K\d+)\s*(\]|】)/gi, (full, _l, refRaw) => {
+    const ref = String(refRaw).toUpperCase();
+    if (validRefs.has(ref)) return `[${ref}]`;
+    if (!blockedRefs.includes(ref)) blockedRefs.push(ref);
+    return "";
+  });
+  const effectiveStatus = validSources.length ? "SOURCED" : (lastStatus || "ANSWER_ONLY");
+  if (effectiveStatus === "ANSWER_ONLY" && text && !/知识助手建议|未提供原文/.test(text)) {
+    text = text.replace(/\s+$/, "") + "\n\n> 说明：以上公司经验部分为**知识助手建议，未提供原文**，请结合现场 SAP 数据与现行制度核实。";
+  }
+  return {
+    answer: text,
+    blockedRefs,
+    evidence: {
+      status: effectiveStatus,
+      traceId: validSources[0]?.traceId || lastTraceId,
+      sources: validSources,
+      needsSapVerify,
+      message: lastMessage,
+      blockedRefs
+    }
+  };
 }
 
 function clip(s, n = MAX_TOOL_CHARS) {
@@ -573,6 +724,13 @@ function createRunReads() {
     if (name === "describe_table" && typeof args.table === "string") {
       return name + stableArgs({ ...args, table: args.table.trim().toUpperCase() });
     }
+    if (name === "search_sap_knowledge" && typeof args.query === "string" && args.query.trim()) {
+      return name + stableArgs({
+        query: args.query.trim(),
+        module: String(args.module || "").trim(),
+        error_code: String(args.error_code || "").trim()
+      });
+    }
     return "";
   }
   return {
@@ -609,7 +767,7 @@ function createRunReads() {
   };
 }
 
-function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBackend, cardCtx, resultTables, reads) {
+function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBackend, cardCtx, resultTables, reads, onKbEvidence) {
   // 同一轮并行 describe_table 时串行发给 SAP，避免并发更新 ZAI_BRUN-DESC_TABS 互相覆盖
   let descQueue = Promise.resolve();
   const describedTables = new Set();
@@ -655,14 +813,35 @@ function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBack
         if (r && r.display) emit({ type: "display", tool: t.name, display: r.display });
         if (r && r.ok === false) {
           const msg = r.message || "未知原因";
-          const hint = QUOTA_RE.test(msg) ? QUOTA_HINT : NO_RETRY_RE.test(msg) ? NO_RETRY_HINT : "";
+          if (t.name === "search_sap_knowledge" && onKbEvidence) {
+            let parsedKb = null;
+            if (typeof r.content === "string" && r.content.trim().startsWith("{")) {
+              try { parsedKb = JSON.parse(r.content); } catch { /* ignore */ }
+            }
+            onKbEvidence(parsedKb || { ok: false, status: "ERROR", message: msg, sources: [] });
+          }
+          const cls = classifyToolError(r.content || msg);
+          const hint = cls.category === "QUOTA" ? QUOTA_HINT
+            : cls.category === "PARAM_ERROR" ? PARAM_ERR_HINT
+              : !cls.retryable ? NO_RETRY_HINT : "";
           return `工具执行失败：${msg}` + hint;
         }
         if (r && r.card && typeof r.card === "object") {
           onCard(enrichReportCard(r.card, args, cardCtx ? cardCtx() : {}));
           return CARD_TOOL_TEXT;
         }
-        let out = clip(r && r.content != null ? r.content : r);
+        const raw = r && r.content != null ? r.content : r;
+        let out;
+        if (t.name === "search_sap_knowledge" && onKbEvidence) {
+          let parsed;
+          try { parsed = typeof raw === "string" ? JSON.parse(raw) : raw; } catch { /* handled below */ }
+          if (!parsed || typeof parsed.status !== "string") {
+            parsed = { ok: false, status: "ERROR", message: "公司知识返回格式异常，请稍后重试。", sources: [] };
+          }
+          out = JSON.stringify(onKbEvidence(parsed));
+        } else {
+          out = clip(raw);
+        }
         let ok = toolOk(out);
         if (t.name === "describe_table" && ok) {
           const tab = String(args?.table || "").trim().toUpperCase();
@@ -695,7 +874,12 @@ function buildSapTools(client, run, emit, signal, onCard, onDatasets, folderBack
         const ids = r && Array.isArray(r.datasets) && ok
           ? onDatasets(t.name, r.datasets, config && config.toolCall && config.toolCall.id,
             t.name === "query_result" && r.querySeq > 0 ? { runId: run.runId, querySeq: r.querySeq } : null) : [];
-        let extraHint = !ok ? (QUOTA_RE.test(out) ? QUOTA_HINT : NO_RETRY_RE.test(out) ? NO_RETRY_HINT : "") : "";
+        const errCls = !ok ? classifyToolError(out) : null;
+        let extraHint = !ok
+          ? (errCls.category === "QUOTA" ? QUOTA_HINT
+            : errCls.category === "PARAM_ERROR" ? PARAM_ERR_HINT
+              : !errCls.retryable ? NO_RETRY_HINT : "")
+          : "";
         if (!ok && t.name === "run_sql" && NEED_DESC_RE.test(out)) {
           extraHint += "\n（提示：系统按本次运行单独校验 describe_table 记录，请先调用 describe_table 确认该表，不要原样重试 run_sql。）";
         }
@@ -1160,16 +1344,20 @@ export function resolveDirectLlm(override, serverDirect, think) {
   if (thinkMode && /^(DS|QW)[01]$/.test(thinkMode) && typeof think === "boolean") {
     thinkMode = thinkMode.slice(0, 2) + (think ? "1" : "0");
   }
+  const customUrl = String(override.endpointUrl || "").trim();
+  const srvUrl = String(srv.endpointUrl || "").trim();
+  const isCustomEndpoint = !!(override.isCustomEndpoint || (customUrl && (!srvUrl || customUrl !== srvUrl)));
   return {
     endpointUrl: endpointUrl || "https://direct-llm.local/v1/chat/completions",
     apiModel: String(override.apiModel || srv.apiModel || "").trim(),
     modelType,
     authType: String(override.authType || srv.authType || "NONE").toUpperCase(),
-    apiKey: String(override.apiKey || srv.apiKey || ""),
+    apiKey: String(override.apiKey || (!isCustomEndpoint && srv.apiKey) || ""),
     temperature: override.temperature != null ? Number(override.temperature)
       : (srv.temperature != null ? Number(srv.temperature) : null),
     maxTokens: Number(override.maxTokens || srv.maxTokens || 0) || 4096,
     thinkMode,
+    isCustomEndpoint,
     fetch: typeof override.fetch === "function" ? override.fetch : null
   };
 }
@@ -1225,6 +1413,17 @@ export function createDirectFetch(direct) {
     const text = await res.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { /* 非 JSON */ }
+    if (res.status === 403) {
+      const ipBlock = GATEWAY_IP_RE.test(text || "");
+      const m403 = (data && ((data.error && data.error.message) || data.message)) || "";
+      const message = ipBlock
+        ? `模型网关返回 HTTP 403（请求来源 IP 被拒${m403 ? "：" + m403 : ""}），请关闭「直连流式」切回已批准的 SAP 转发路径。`
+        : `模型接口返回 HTTP 403（访问被拒${m403 ? "：" + m403 : ""}），请核对地址、密钥或服务授权。`;
+      return new Response(JSON.stringify({ error: { message, type: ipBlock ? "gateway_403_ip" : "gateway_403" } }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
     if (data && data.error && data.error.message) {
       return new Response(text, { status: res.status, headers: { "Content-Type": "application/json" } });
     }
@@ -1366,12 +1565,14 @@ export async function run(o) {
     ? o.images.filter(x => x && typeof x.dataUrl === "string" && /^data:image\//i.test(x.dataUrl)).slice(0, 6)
     : [];
   const sapQuestion = String(o.question || "").trim() || (imgs.length ? `[图片 × ${imgs.length}] 请查看并分析图片内容` : "");
+  const customRequest = o.directLlm?.enabled && o.directLlm.isCustomEndpoint;
   const runInfo = await client.startRun({
     sessionId: ctx.sessionId || "", scene: ctx.scene || "", modelId: ctx.modelId || "",
     question: sapQuestion, think: !!ctx.think, skillId: ctx.skillId || "",
     focusArtifactId: ctx.focusArtifactId || "",
+    kbMode: customRequest ? "OFF" : (ctx.kbMode || ""),
     builtinVersion: builtinCache.version,
-    chatContext: true,
+    chatContext: !customRequest,
     folder: o.folderBackend ? o.folderBackend.name : (o.folder ? o.folder.name : "")
   }, { signal: o.signal });
   if (!runInfo || !runInfo.runId) throw new SapAgentError("SAP 没有返回运行号", 0, runInfo);
@@ -1501,7 +1702,25 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
   const reads = createRunReads();
   const direct = resolveDirectLlm(o.directLlm, runInfo.directLlm, o.context && o.context.think);
   const useStream = !!(direct || o.stream);
-  const model = createRunModel(runInfo, client, inner.signal, track, reads, direct, useStream);
+  // V1.0 §4.2 / K07: 主模型走用户自定义直连地址时，默认禁止把公司知识融合进未获批准的自定义地址
+  const customDirectKbBlocked = !!direct?.isCustomEndpoint;
+  const omitKb = customDirectKbBlocked || o.context?.kbMode === "OFF";
+  const effectiveRunInfo = omitKb ? {
+    ...runInfo,
+    tools: (runInfo.tools || []).filter(t => t && t.name !== "search_sap_knowledge")
+  } : runInfo;
+  if (customDirectKbBlocked) {
+    emit({ type: "warn", message: "自定义直连仅发送本轮提问，不带历史对话、摘要或公司知识。需要结合知识时请使用 SAP 转发或只查知识。" });
+  }
+  const kbRecords = [];
+  const onKbEvidence = (ev) => {
+    if (ev && typeof ev === "object") {
+      const evidence = registerKnowledgeEvidence(ev, kbRecords);
+      emit({ type: "kb_evidence", evidence });
+      return evidence;
+    }
+  };
+  const model = createRunModel(effectiveRunInfo, client, inner.signal, track, reads, direct, useStream);
   const makeAuxiliaryModel = (extra) => {
     const auxFetch = direct ? createDirectFetch(direct) : client.modelFetch(runInfo.runId);
     const auxBaseURL = direct
@@ -1609,7 +1828,7 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
     texts: [...trace.filter(x => x && x.type === "say").map(x => x.text).reverse(), o.question || ""],
     onReadResult: text => readResultDatasets.push(...parseReadResultDatasets(text))
   });
-  const tools = buildSapTools(client, runInfo, emit, inner.signal, onCard, onDatasets, folderBackend, cardCtx, resultTables, reads);
+  const tools = buildSapTools(client, effectiveRunInfo, emit, inner.signal, onCard, onDatasets, folderBackend, cardCtx, resultTables, reads, onKbEvidence);
   if (folderBackend && !(folderBackend.opts && folderBackend.opts.readOnly)) tools.push(buildDeleteTool(folderBackend), ...buildOfficeTools(folderBackend, resultTables));
   const canExport = !!(folderBackend && runInfo.export);
   if (canExport) tools.push(buildExportTool(client, runInfo, folderBackend, inner.signal, o.question));
@@ -1656,6 +1875,7 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
       canAsk ? CHOICE_PROMPT : "",
       canAdt ? ADT_PROMPT : "",
       sqlTool ? ADT_SQL_PROMPT : "",
+      customDirectKbBlocked ? "【直连安全隔离】当前使用自定义直连地址，本轮未开放公司知识工具，不得声称已查公司资料。" : "",
       runInfo.systemPrompt || "",
       memorySection(memoryText)
     ].filter(Boolean).join("\n\n"),
@@ -1666,7 +1886,10 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
     middleware: [todoListMiddleware(), summarization]
   });
 
-  const { messages, checkpoint } = await prepareChatHistory(o, runInfo, model, ctxPlan, inner.signal);
+  // 旧历史、压缩摘要以及未保存的本地答复都可能含公司知识。隔离必须早于摘要模型调用。
+  const { messages, checkpoint } = customDirectKbBlocked
+    ? { messages: [], checkpoint: null }
+    : await prepareChatHistory(o, runInfo, model, ctxPlan, inner.signal);
   if (checkpoint) track({ type: "compacted", scope: "chat" });
   let replyIndex = messages.length - 1;
   while (messages[replyIndex]?.role === "assistant" && messages[replyIndex].content === MODEL_GATEWAY_TIMEOUT) {
@@ -1845,8 +2068,10 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
               }
               if (!calls.length && t) {
                 ({ answer, datasets } = selectResultTables(t, resultTables));
+                const checkedKb = verifyKnowledgeCitations(answer, kbRecords);
+                answer = checkedKb.answer;
                 streamedAnswer = wasStreamedText;
-                emit({ type: "answer", text: answer, streamed: wasStreamedText });
+                emit({ type: "answer", text: answer, streamed: wasStreamedText, kbEvidence: checkedKb.evidence });
               }
             } else if (ty === "tool") {
               if (m.name === "write_todos") continue;
@@ -1889,8 +2114,10 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
   }
   if (card && status === "OK") answer = String(card.answer || answer || "请在下面的参数卡里核对参数后提交。");
   else if (askOther && status === "OK") answer = askOther + "\n\n请在输入框里直接说明。";
-  else if (loopStop && status === "OK") answer = loopStopAnswer(loopStop, loopStop.label || loopStop.tool);
+  else if (loopStop && status === "OK") answer = loopStopAnswer(loopStop, loopStop.label || loopStop.tool, runInfo.runId);
   if (card || askOther || loopStop) datasets = [];
+  const finalKb = verifyKnowledgeCitations(answer, kbRecords);
+  if (finalKb.evidence && !card && !askOther && !loopStop) answer = finalKb.answer;
 
   // 会话标题：只在任务第一轮、正常结束时起；用一个不开流式、输出很短的模型实例
   let title = "";
@@ -1931,6 +2158,7 @@ async function executeRun(o, { runInfo, client, inner, trace, changes, started, 
   if (status !== "OK") throw Object.assign(new Error(errorMsg || status), { status, httpStatus, trace, runId: runInfo.runId, partial });
   return {
     answer, streamed: streamedAnswer, runId: runInfo.runId, trace, card, datasets, title,
+    kbEvidence: finalKb.evidence,
     skills: [...skillsUsed.values()],
     changes: changes.slice(), elapsedMs: Date.now() - started, folder: sharedFolder
   };
